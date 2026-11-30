@@ -204,8 +204,9 @@ export interface Finding {
   comment_id: number | null;
   outcome: Outcome | null;
   resolved_by_job: number | null;
-  // Why a later job closed it: fixed (null, as before this existed) or outside the PR's job.
-  resolved_as?: 'out_of_scope' | null;
+  // Why a later job closed it: fixed (null, as before this existed), outside the PR's job, or
+  // accepted from a person's reply that it's out of scope or not blocking.
+  resolved_as?: 'out_of_scope' | 'accepted' | null;
   // The inline comment exactly as posted, to tell later whether you edited it.
   posted_body: string | null;
   created_at: string;

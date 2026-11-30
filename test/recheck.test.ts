@@ -223,7 +223,7 @@ describe('re-checking open findings', () => {
   });
 
   // Runs a re-check with a model that answers `verdicts`, and returns what was posted.
-  async function recheck(verdicts: { id: number; status: 'open' | 'resolved' | 'out_of_scope'; reason: string }[], opts: FakeOpts = {}, mode: Job['mode'] = 'publish') {
+  async function recheck(verdicts: { id: number; status: 'open' | 'resolved' | 'out_of_scope' | 'accepted'; reason: string }[], opts: FakeOpts = {}, mode: Job['mode'] = 'publish') {
     const { gh, sent } = fakeGitHub(opts);
     const prompts: string[] = [];
     const router = {
@@ -341,6 +341,38 @@ describe('re-checking open findings', () => {
     assert.match(body, /\*\*Outside this PR\*\*\n\n- Crash \(`a\.js`\): This PR does not change a\.js\./);
     assert.equal(db.get<{ resolved_as: string }>('SELECT resolved_as FROM findings WHERE id = ?', blocker.id)!.resolved_as, 'out_of_scope');
     assert.ok(events.includes("Re-check: 0 still open, 1 resolved, 1 outside this PR's job"));
+  });
+
+  it('approves when a person replied that what is left is not blocking', async () => {
+    const { sent, job, events } = await recheck(
+      [
+        { id: blocker.id, status: 'accepted', reason: '@author says this is tracked in #134.' },
+        { id: minor.id, status: 'resolved', reason: 'Fine.' },
+      ],
+      { replies: [{ in_reply_to_id: 600, body: 'Not blocking for this PR, tracked in #134.' }] },
+    );
+    assert.equal(sent.reviews[0].event, 'APPROVE');
+    assert.equal(job.approve_note, null);
+    const body = String(sent.reviews[0].body);
+    assert.match(body, /Everything from my last review is resolved\. One finding from my last review no longer counts, going by the reply on it\./);
+    assert.match(body, /\*\*Not blocking, as replied\*\*\n\n- Crash \(`a\.js`\): @author says this is tracked in #134\./);
+    assert.doesNotMatch(body, /Still open/);
+    assert.equal(db.get<{ resolved_as: string }>('SELECT resolved_as FROM findings WHERE id = ?', blocker.id)!.resolved_as, 'accepted');
+    assert.ok(events.includes('Re-check: 0 still open, 1 resolved, 1 accepted from replies'));
+  });
+
+  it('keeps a finding open when the model accepts a reply nobody wrote', async () => {
+    const { sent, job } = await recheck([
+      { id: blocker.id, status: 'accepted', reason: '@author says this is fine.' },
+      { id: minor.id, status: 'resolved', reason: 'Fine.' },
+    ]);
+    assert.equal(sent.reviews[0].event, 'REQUEST_CHANGES');
+    assert.notEqual(job.review_state, 'APPROVED');
+    const row = db.get<{ resolved_by_job: number | null; resolved_as: string | null }>('SELECT resolved_by_job, resolved_as FROM findings WHERE id = ?', blocker.id)!;
+    assert.equal(row.resolved_by_job, null);
+    assert.equal(row.resolved_as, null);
+    const warn = db.events(job.id).find((e) => e.message === 'Kept "Crash" open: the model said a reply accepted it, but nobody replied');
+    assert.equal(warn?.level, 'warn');
   });
 
   it('keeps a finding open when the model gives it no verdict', async () => {

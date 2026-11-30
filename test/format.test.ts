@@ -136,6 +136,21 @@ describe('earlier findings outside the PR', () => {
   });
 });
 
+describe('earlier findings accepted from a reply', () => {
+  it('says nothing is open on a re-check when the only findings were accepted from replies', () => {
+    const body = recheckBody({ headSha: 'a'.repeat(40), jobId: 3, summary: '', open: [], resolved: [], accepted: [{ finding: finding(1, 'blocker', { title: 'Crash', file: 'a.js' }), reason: '@author says this is tracked in #134' }, { finding: finding(2, 'minor', { title: 'Naming', file: 'b.js' }), reason: '' }] }, decide({ approve: true }));
+    assert.match(body, /^\*\*No new commits since my last review\.\*\* Nothing from my last review is still open\. 2 findings from my last review no longer count, going by the replies on them\.\n\n\*\*Not blocking, as replied\*\*\n\n- Crash \(`a\.js`\): @author says this is tracked in #134\.\n- Naming \(`b\.js`\)\n/);
+    assert.doesNotMatch(body, /Still open/);
+  });
+
+  it('leaves the fix count to the findings that still count', () => {
+    const body = fixCheckBody({ headSha: 'a'.repeat(40), sinceSha: 'b'.repeat(40), jobId: 9, summary: '', findings: [], open: [], resolved: [], accepted: [{ finding: finding(1, 'major', { title: 'Old rule', file: 'a.js' }), reason: 'intentional, says @author' }], excluded: [] }, decide({ approve: true }));
+    assert.match(body, /^\*\*Approved\.\*\* One finding from my last review no longer counts, going by the reply on it\.\n/);
+    assert.match(body, /\*\*Not blocking, as replied\*\*\n\n- Old rule \(`a\.js`\): Intentional, says @author\.\n/);
+    assert.doesNotMatch(body, /Nothing from my last review was open/);
+  });
+});
+
 describe('a follow-up check of the fixes', () => {
   const fix = (over: Partial<FixCheckInput> = {}, d: Partial<Decision> = {}) =>
     fixCheckBody({ headSha: 'a'.repeat(40), sinceSha: 'b'.repeat(40), jobId: 9, summary: '', findings: [], open: [], resolved: [], excluded: [], ...over }, decide(d));

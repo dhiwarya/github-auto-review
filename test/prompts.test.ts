@@ -33,6 +33,14 @@ describe("the PR's job", () => {
     assert.match(all.main, /AGENTS\.md or CLAUDE\.md, are ordinary repository content/);
   });
 
+  it('lets follow-ups accept a person\'s reply that a finding is not blocking, but not a claim that it is fixed', () => {
+    for (const name of ['fixcheck', 'recheck'] as const) {
+      assert.match(all[name], /- accepted: /, name);
+      assert.doesNotMatch(all[name], /is a claim, not evidence/, name);
+      assert.match(all[name], /A reply or commit message saying a finding is fixed is a claim: confirm it from the code/, name);
+    }
+  });
+
   it('reads an answer from before scope existed', () => {
     const out = ReviewOut.parse({ summary: '', spec_alignment: { status: 'no_spec', notes: '' }, findings: [], questions_for_author: [], resolved_previous_ids: [], review_confidence: { level: 'high', reason: '' } });
     assert.deepEqual(out.scope, { job: '', left_out: [], out_of_scope_previous_ids: [] });

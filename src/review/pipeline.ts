@@ -10,7 +10,7 @@ import type { Checkout, RepoCache } from '../git/mirror.ts';
 import { parsePatch } from '../github/diff.ts';
 import type { GitHub } from '../github/client.ts';
 import { removeLabel, showLabel } from '../github/labels.ts';
-import { getLinkedRefs, getPr, listDiscussion, listPrFiles, type PrInfo } from '../github/prs.ts';
+import { getLinkedRefs, getPr, listDiscussion, listPrFiles, type PrComment, type PrInfo } from '../github/prs.ts';
 import { myVerdict, PendingReviewExists, isOwnComment, postReview, type InlineComment, type ReviewEvent } from '../github/publish.ts';
 import { NoProviderAvailable, type Router } from '../llm/router.ts';
 import { containsSecret, ownSecrets } from '../secrets.ts';
@@ -38,6 +38,18 @@ const EXTERNAL_DOCS_DIR = '.external-docs';
 
 // The review contains one of the app's own credentials. Never retried.
 export class UnsafeToPost extends Error {}
+
+// What people said on the PR: the app's own comments and other bots' are left out.
+export function peopleSaid(discussion: PrComment[]): PrComment[] {
+  return discussion.filter((c) => !isOwnComment(c.body) && !/\[bot\]$/i.test(c.author));
+}
+
+// A follow-up may accept a person's reply that a finding is out of scope or not blocking, on
+// their word. The model can't be trusted to know a reply exists, so this checks one does: in
+// the finding's own thread, or anywhere in the PR conversation since the last review.
+function someoneReplied(f: Finding, people: PrComment[]): boolean {
+  return people.some((c) => c.inReplyTo === null || (f.comment_id !== null && c.inReplyTo === f.comment_id));
+}
 
 export class ReviewPipeline {
   private readonly gh: GitHub;
@@ -264,13 +276,18 @@ export class ReviewPipeline {
 
       const resolvedIds = new Set(outs.flatMap((o) => o.resolved_previous_ids));
       // Outside the PR's job: closed like a fixed one, but said so, and never counted.
-      const outsideIds = new Set(outs.flatMap((o) => o.scope.out_of_scope_previous_ids).filter((id) => !resolvedIds.has(id)));
+      // Accepted from a person's reply (fix check only): closed and listed on its own, never counted.
+      const acceptedIds = new Set((fix?.accepted ?? []).filter((id) => !resolvedIds.has(id)));
+      const outsideIds = new Set(outs.flatMap((o) => o.scope.out_of_scope_previous_ids).filter((id) => !resolvedIds.has(id) && !acceptedIds.has(id)));
       const resolved = previous.filter((f) => resolvedIds.has(f.id));
       const outside = previous.filter((f) => outsideIds.has(f.id));
-      const stillOpen = previous.filter((f) => !resolvedIds.has(f.id) && !outsideIds.has(f.id));
+      const accepted = previous.filter((f) => acceptedIds.has(f.id));
+      const stillOpen = previous.filter((f) => !resolvedIds.has(f.id) && !outsideIds.has(f.id) && !acceptedIds.has(f.id));
       for (const f of resolved) this.db.updateFinding(f.id, { resolved_by_job: job.id });
       for (const f of outside) this.db.updateFinding(f.id, { resolved_by_job: job.id, resolved_as: 'out_of_scope' });
+      for (const f of accepted) this.db.updateFinding(f.id, { resolved_by_job: job.id, resolved_as: 'accepted' });
       if (outside.length) this.db.event(job.id, `Outside this PR's job, no longer counted: ${outside.map((f) => `"${f.title}"`).join(', ')}`);
+      if (accepted.length) this.db.event(job.id, `Accepted from replies, no longer counted: ${accepted.map((f) => `"${f.title}"`).join(', ')}`);
 
       const posted = inserted.filter((f) => f.status !== 'dropped');
       // Free text is posted as written, so it gets the same secret check as the findings.
@@ -300,7 +317,7 @@ export class ReviewPipeline {
       const parts: ReviewParts = fix
         ? {
             kind: 'fixcheck', headSha: job.head_sha, sinceSha: job.since_sha!, jobId: job.id, summary: lead?.text ?? '', findings: posted,
-            open: stillOpen.map(reasonOf), resolved: resolved.map(reasonOf), outOfScope: outside.map(reasonOf), excluded: ctx.excluded,
+            open: stillOpen.map(reasonOf), resolved: resolved.map(reasonOf), outOfScope: outside.map(reasonOf), accepted: accepted.map(reasonOf), excluded: ctx.excluded,
           }
         : ctx.recheckOnly
         ? {
@@ -481,7 +498,15 @@ export class ReviewPipeline {
     const parsed = FixCheckOut.safeParse(res.output);
     if (!parsed.success) throw new Error(`the follow-up check returned an unexpected shape: ${parsed.error.issues[0]?.message ?? ''}`);
     const ids = new Set(open.map((f) => f.id));
-    const verdicts = parsed.data.verdicts.filter((v) => ids.has(v.id));
+    const people = peopleSaid(discussion);
+    // An accepted verdict with no reply from a person behind it stays open.
+    const verdicts = parsed.data.verdicts.filter((v) => ids.has(v.id)).map((v) => {
+      if (v.status !== 'accepted') return v;
+      const f = open.find((o) => o.id === v.id)!;
+      if (someoneReplied(f, people)) return v;
+      this.db.event(job.id, `Kept "${f.title}" open: the model said a reply accepted it, but nobody replied`, 'warn');
+      return { ...v, status: 'open' as const };
+    });
     const out: ReviewOut = {
       summary: parsed.data.summary,
       // Its verdicts say which earlier findings are outside the PR's job.
@@ -493,7 +518,8 @@ export class ReviewPipeline {
       resolved_previous_ids: verdicts.filter((v) => v.status === 'resolved').map((v) => v.id),
       review_confidence: parsed.data.review_confidence,
     };
-    return { out, provider: res.provider, model: res.model, reasons: new Map(verdicts.map((v) => [v.id, v.reason])) };
+    const accepted = verdicts.filter((v) => v.status === 'accepted').map((v) => v.id);
+    return { out, provider: res.provider, model: res.model, reasons: new Map(verdicts.map((v) => [v.id, v.reason])), accepted };
   }
 
   // The review was requested again with no new commits. Nothing new is raised on code that
@@ -504,7 +530,7 @@ export class ReviewPipeline {
     const jobs = this.db.jobsForPr(job.repo, job.pr_number);
     const last = jobs.find((j) => j.id !== job.id && j.state === 'done' && j.head_sha === job.head_sha && j.dry_run === job.dry_run);
 
-    const verdicts = new Map<number, { status: 'open' | 'resolved' | 'out_of_scope'; reason: string }>();
+    const verdicts = new Map<number, { status: 'open' | 'resolved' | 'out_of_scope' | 'accepted'; reason: string }>();
     let summary = '';
     let pass: { level: Confidence; reason: string } | null = null;
     let smuggled = false;
@@ -524,6 +550,7 @@ export class ReviewPipeline {
         const prompt = recheckPrompt(pr, open, discussion, issues, prFiles);
         const threads = new Set(open.map((f) => f.comment_id).filter((id) => id !== null));
         const people = discussion.filter((c) => !isOwnComment(c.body));
+        const persons = peopleSaid(discussion);
         this.db.setEvidence(job.id, {
           diff: null,
           ...refsEvidence(issues, prs),
@@ -557,7 +584,14 @@ export class ReviewPipeline {
           smuggled ||= scrubbed.smuggled;
           return scrubbed.text;
         };
-        for (const v of parsed.data.verdicts) verdicts.set(v.id, { status: v.status, reason: clean(v.reason) });
+        for (const v of parsed.data.verdicts) {
+          const f = open.find((o) => o.id === v.id);
+          // An accepted verdict with no reply from a person behind it stays open.
+          if (v.status === 'accepted' && f && !someoneReplied(f, persons)) {
+            this.db.event(job.id, `Kept "${f.title}" open: the model said a reply accepted it, but nobody replied`, 'warn');
+            verdicts.set(v.id, { status: 'open', reason: clean(v.reason) });
+          } else verdicts.set(v.id, { status: v.status, reason: clean(v.reason) });
+        }
         summary = clean(parsed.data.summary);
         pass = { level: parsed.data.review_confidence.level, reason: clean(parsed.data.review_confidence.reason) };
       } finally {
@@ -569,14 +603,18 @@ export class ReviewPipeline {
       this.db.event(job.id, 'The re-check put a credential that is not in the PR into its text. It was redacted; check the PR for prompt injection.', 'warn');
     }
 
-    // A finding without a verdict stays open: only an explicit "resolved" or "out_of_scope" closes one.
-    const resolved = open.filter((f) => verdicts.get(f.id)?.status === 'resolved');
-    const outside = open.filter((f) => verdicts.get(f.id)?.status === 'out_of_scope');
-    const stillOpen = open.filter((f) => verdicts.get(f.id)?.status !== 'resolved' && verdicts.get(f.id)?.status !== 'out_of_scope');
+    // A finding without a verdict stays open: only an explicit "resolved", "out_of_scope" or
+    // (checked) "accepted" closes one.
+    const statusOf = (f: Finding) => verdicts.get(f.id)?.status;
+    const resolved = open.filter((f) => statusOf(f) === 'resolved');
+    const outside = open.filter((f) => statusOf(f) === 'out_of_scope');
+    const accepted = open.filter((f) => statusOf(f) === 'accepted');
+    const stillOpen = open.filter((f) => statusOf(f) !== 'resolved' && statusOf(f) !== 'out_of_scope' && statusOf(f) !== 'accepted');
     for (const f of resolved) this.db.updateFinding(f.id, { resolved_by_job: job.id });
     for (const f of outside) this.db.updateFinding(f.id, { resolved_by_job: job.id, resolved_as: 'out_of_scope' });
+    for (const f of accepted) this.db.updateFinding(f.id, { resolved_by_job: job.id, resolved_as: 'accepted' });
     const reasonOf = (f: Finding) => ({ finding: f, reason: verdicts.get(f.id)?.reason ?? '' });
-    this.db.event(job.id, open.length ? `Re-check: ${stillOpen.length} still open, ${resolved.length} resolved${outside.length ? `, ${outside.length} outside this PR's job` : ''}` : 'No findings from earlier reviews are open, so there was nothing to re-check');
+    this.db.event(job.id, open.length ? `Re-check: ${stillOpen.length} still open, ${resolved.length} resolved${outside.length ? `, ${outside.length} outside this PR's job` : ''}${accepted.length ? `, ${accepted.length} accepted from replies` : ''}` : 'No findings from earlier reviews are open, so there was nothing to re-check');
 
     // With nothing re-read, the last review's rating of this same code still stands.
     const assessment = pass
@@ -599,7 +637,7 @@ export class ReviewPipeline {
       confidence_notes: assessment ? assessment.reasons.join('\n') || null : (last?.confidence_notes ?? null),
     });
 
-    this.db.setKv(partsKey(job.id), JSON.stringify({ kind: 'recheck', headSha: job.head_sha, summary, open: stillOpen.map(reasonOf), resolved: resolved.map(reasonOf), outOfScope: outside.map(reasonOf), jobId: job.id } satisfies ReviewParts));
+    this.db.setKv(partsKey(job.id), JSON.stringify({ kind: 'recheck', headSha: job.head_sha, summary, open: stillOpen.map(reasonOf), resolved: resolved.map(reasonOf), outOfScope: outside.map(reasonOf), accepted: accepted.map(reasonOf), jobId: job.id } satisfies ReviewParts));
     job = this.db.updateJob(job.id, { review_body: await this.previewBody(job, pr, []) });
 
     if (signal.aborted) throw signal.reason;

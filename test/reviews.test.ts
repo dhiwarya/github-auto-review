@@ -342,6 +342,35 @@ describe('choosing the reviews', { skip: process.platform === 'win32' && 'uses P
     assert.doesNotMatch(body, /logging rule is tracked/, 'what was left out is not posted');
   });
 
+  it('stops counting an earlier finding a person replied is not blocking', async () => {
+    const { db, cfg } = fresh('acceptedfix');
+    const { earlier, next } = followUp(db, 11, fixed);
+    const { router, runs } = fakeRouter({
+      fixcheck: {
+        summary: 'The rest is fine.',
+        verdicts: [{ id: earlier.id, status: 'accepted', reason: '@author says zero is ruled out by the caller and tracked in #134.' }],
+        findings: [],
+        review_confidence: { level: 'high', reason: 'Read the change.' },
+      },
+    });
+    // The fake GitHub has a PR conversation comment from the author since the last review.
+    await new ReviewPipeline(fakeGitHub(base, fixed), cfg, db, router, cache).run(next, new AbortController().signal);
+
+    assert.match(runs[0].instructions, /- accepted: a person on the PR/);
+    const done = db.job(next.id)!;
+    assert.equal(done.state, 'done');
+    assert.equal(done.confidence, 'high', 'an accepted major no longer lowers confidence');
+    assert.equal(done.approve_note, null, 'nothing holds back an approval');
+    const row = db.get<{ resolved_by_job: number; resolved_as: string }>('SELECT resolved_by_job, resolved_as FROM findings WHERE id = ?', earlier.id)!;
+    assert.deepEqual({ ...row }, { resolved_by_job: next.id, resolved_as: 'accepted' });
+    const body = done.review_body ?? '';
+    assert.match(body, /^\*\*[^*]+\*\* One finding from my last review no longer counts, going by the reply on it\.\n/);
+    assert.doesNotMatch(body, /Nothing from my last review was open/);
+    assert.match(body, /\*\*Not blocking, as replied\*\*\n\n- Dividing by zero \(`app\.js`\): @author says zero is ruled out by the caller and tracked in #134\./);
+    assert.doesNotMatch(body, /Still open/);
+    assert.ok(db.events(next.id).some((e) => e.message === 'Accepted from replies, no longer counted: "Dividing by zero"'));
+  });
+
   it('lets a full review rule earlier findings outside the PR\'s job', async () => {
     const { db, cfg } = fresh('outsidefull');
     setRepo(cfg, 'acme/api', { followUp: 'full' });

@@ -125,7 +125,7 @@ export const recheckSchema = {
         required: ['id', 'status', 'reason'],
         properties: {
           id: { type: 'integer' },
-          status: enumOf(['open', 'resolved', 'out_of_scope']),
+          status: enumOf(['open', 'resolved', 'out_of_scope', 'accepted']),
           reason: str,
         },
       },
@@ -256,7 +256,7 @@ export type VerifyOut = z.infer<typeof VerifyOut>;
 
 export const RecheckOut = z.object({
   summary: z.string(),
-  verdicts: z.array(z.object({ id: z.number().int(), status: z.enum(['open', 'resolved', 'out_of_scope']), reason: z.string() })),
+  verdicts: z.array(z.object({ id: z.number().int(), status: z.enum(['open', 'resolved', 'out_of_scope', 'accepted']), reason: z.string() })),
   review_confidence: ReviewOut.shape.review_confidence,
 });
 export type RecheckOut = z.infer<typeof RecheckOut>;
