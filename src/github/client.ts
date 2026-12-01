@@ -31,7 +31,9 @@ function resolveToken(): { token: string; source: GitHub['authSource'] } {
   throw new Error('No GitHub token. Set GITHUB_TOKEN in .env, or sign in with `gh auth login`.');
 }
 
-function recordLimits(map: Map<string, RateLimit>, headers: Record<string, string | number | undefined> | undefined) {
+export function recordLimits(map: Map<string, RateLimit>, headers: Record<string, string | number | undefined> | undefined, status?: number) {
+  // A 401's rate-limit headers describe GitHub's anonymous allowance (60 an hour), not the token's.
+  if (status === 401) return;
   if (!headers) return;
   const resource = headers['x-ratelimit-resource'];
   const limit = headers['x-ratelimit-limit'];
@@ -59,9 +61,9 @@ export async function connectGitHub(): Promise<GitHub> {
       onSecondaryRateLimit: (retryAfter: number, _options: unknown, _octokit: unknown, retryCount: number) => retryAfter <= 30 && retryCount < 1,
     },
   });
-  octokit.hook.after('request', (response) => recordLimits(rateLimits, response.headers as Record<string, string>));
+  octokit.hook.after('request', (response) => recordLimits(rateLimits, response.headers as Record<string, string>, response.status));
   octokit.hook.error('request', (error) => {
-    recordLimits(rateLimits, (error as { response?: { headers?: Record<string, string> } }).response?.headers);
+    recordLimits(rateLimits, (error as { response?: { headers?: Record<string, string> } }).response?.headers, (error as { status?: number }).status);
     throw error;
   });
   // Asks GitHub who this token belongs to. That account is "you": its review requests

@@ -98,7 +98,10 @@ export class Poller {
         return;
       }
       const core = this.gh.rateLimits.get('core');
-      if (core && core.remaining < CORE_RESERVE) {
+      // The poller sends no requests while paused, so the cached reading can't refresh on its
+      // own. Once its reset time has passed it is stale: poll normally and let the next
+      // response refresh it.
+      if (core && core.remaining < CORE_RESERVE && Date.parse(core.reset) > Date.now()) {
         this.pause(new Date(core.reset).getTime(), `Only ${core.remaining} GitHub requests left this hour, kept for posting reviews`);
         return;
       }

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { Db } from '../src/db.ts';
-import { rateLimited, type GitHub } from '../src/github/client.ts';
+import { rateLimited, recordLimits, type GitHub, type RateLimit } from '../src/github/client.ts';
 import { RepoWatcher } from '../src/github/watch.ts';
 import { Poller } from '../src/jobs/poller.ts';
 import { SettingsStore } from '../src/settings.ts';
@@ -171,5 +171,44 @@ describe('rate limits', () => {
       db.sql.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('polls normally when the cached low reading is from a window that has already reset', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prr-stale-'));
+    const db = new Db(dir);
+    try {
+      const cfg = new SettingsStore(db);
+      setRepo(cfg, 'acme/api');
+      const reset = new Date(Date.now() - 5 * 60_000).toISOString();
+      const gh = { me: 'me', rateLimits: new Map([['core', { resource: 'core', limit: 60, remaining: 59, reset }]]) } as unknown as GitHub;
+      let asked = false;
+      const watcher = {
+        stats: { requests: 0, notModified: 0 },
+        startCycle() {},
+        watchStatus: () => [],
+        watchedRepos: async () => {
+          asked = true;
+          return [];
+        },
+      } as unknown as RepoWatcher;
+      const poller = new Poller(gh, cfg, db, { cancel() {} } as never, { syncOnce: async () => {} } as never, watcher);
+      await poller.pollOnce();
+      assert.equal(asked, true, 'polled despite the stale reading');
+      assert.equal(poller.status().pausedUntil, null);
+      assert.doesNotMatch(db.getKv('last_poll_error') ?? '', /requests left/);
+    } finally {
+      db.sql.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("doesn't record a 401's rate-limit headers, which describe the anonymous allowance", () => {
+    const reset = Math.floor(Date.now() / 1000) + 3600;
+    const headers = { 'x-ratelimit-resource': 'core', 'x-ratelimit-limit': '60', 'x-ratelimit-remaining': '59', 'x-ratelimit-reset': String(reset) };
+    const map = new Map<string, RateLimit>();
+    recordLimits(map, headers, 401);
+    assert.equal(map.size, 0);
+    recordLimits(map, { ...headers, 'x-ratelimit-limit': '5000' }, 200);
+    assert.deepEqual(map.get('core'), { resource: 'core', limit: 5000, remaining: 59, reset: new Date(reset * 1000).toISOString() });
   });
 });
