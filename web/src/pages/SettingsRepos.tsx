@@ -132,8 +132,8 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
 
   const copyFrom = (from: RepoConfig) =>
     set((r) => {
-      const { dryRun, mode, profile, reviews, followUp, approval, merge, labels, skipAuthors, excludeGlobs, stalePrDays } = structuredClone(from);
-      Object.assign(r, { dryRun, mode, profile, reviews, followUp, approval, merge, labels, skipAuthors, excludeGlobs, stalePrDays });
+      const { dryRun, mode, profile, reviews, followUp, approval, merge, answers, labels, skipAuthors, excludeGlobs, stalePrDays } = structuredClone(from);
+      Object.assign(r, { dryRun, mode, profile, reviews, followUp, approval, merge, answers, labels, skipAuthors, excludeGlobs, stalePrDays });
     });
 
   return (
@@ -288,6 +288,15 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
             <p className="small muted">The GitHub login needs write access to merge. For a fine-grained token, that's Contents: write.</p>
           </>
         )}
+      </Section>
+
+      <Section title="Questions">
+        <Toggle
+          checked={repo.answers.enabled}
+          onChange={(v) => set((r) => void (r.answers.enabled = v))}
+          label={<strong>Watch for questions that @mention you</strong>}
+          hint="In issues and PR conversations of this repo. For now it only records them; nothing is posted."
+        />
       </Section>
 
       <Section title="Reviews" description="How thoroughly each PR is reviewed, and what for. Each review is a separate model run, so fewer reviews use less of your subscription.">

@@ -8,6 +8,7 @@ import { ACTIVE_STATES, type Job, type ReviewType } from '../types.ts';
 import type { Worker } from './worker.ts';
 import type { OutcomeSync } from './sync.ts';
 import type { PrTracker } from './prs.ts';
+import type { QuestionWatcher } from './questions.ts';
 
 // Polling stops when fewer than this many requests are left in the hourly budget, so
 // posting reviews and labels still works.
@@ -33,6 +34,7 @@ export class Poller {
   readonly watcher: RepoWatcher;
   // Keeps reviewed PRs' status current and auto-merges them.
   private readonly prs: PrTracker | null;
+  private readonly questions?: QuestionWatcher;
   private timer: NodeJS.Timeout | null = null;
   private stopped = false;
   private polling = false;
@@ -41,7 +43,7 @@ export class Poller {
   private strikes = 0; // consecutive "slow down" answers without a retry time
   private lastSyncAt = 0;
 
-  constructor(gh: GitHub, cfg: SettingsStore, db: Db, worker: Worker, sync: OutcomeSync, watcher?: RepoWatcher, prs?: PrTracker) {
+  constructor(gh: GitHub, cfg: SettingsStore, db: Db, worker: Worker, sync: OutcomeSync, watcher?: RepoWatcher, prs?: PrTracker, questions?: QuestionWatcher) {
     this.gh = gh;
     this.cfg = cfg;
     this.db = db;
@@ -49,6 +51,7 @@ export class Poller {
     this.sync = sync;
     this.watcher = watcher ?? new RepoWatcher(gh, cfg);
     this.prs = prs ?? null;
+    this.questions = questions;
   }
 
   start() {
@@ -110,6 +113,7 @@ export class Poller {
       const requestedKeys = new Set<string>();
       const polled = new Set<string>();
       const openByRepo = new Map<string, OpenPr[]>();
+      const polledRepos: string[] = []; // as GitHub spells them, for the question watcher
       for (const repo of await this.watcher.watchedRepos()) {
         let prs: OpenPr[];
         try {
@@ -120,6 +124,7 @@ export class Poller {
           continue;
         }
         polled.add(repo.toLowerCase());
+        polledRepos.push(repo);
         openByRepo.set(repo.toLowerCase(), prs);
         for (const pr of prs) {
           if (pr.draft || !pr.requestedReviewers.some((u) => u.toLowerCase() === me)) continue;
@@ -151,6 +156,7 @@ export class Poller {
 
       // Reviewed PRs: their status on GitHub, and auto-merge.
       if (this.prs) await this.prs.refresh(openByRepo);
+      if (this.questions) await this.questions.check(polledRepos, this.watcher);
 
       // Checking what you did with submitted drafts doesn't need to be as quick.
       if (Date.now() - this.lastSyncAt >= this.cfg.schedule.syncIntervalSec * 1000) {

@@ -33,6 +33,25 @@ export interface CycleStats {
   notModified: number; // of those, free "nothing changed" answers
 }
 
+interface IssueActivity {
+  id: number;
+  html_url: string;
+  user: { login: string } | null;
+  body: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface IssueComment extends IssueActivity {
+  issue_url: string;
+}
+
+interface Issue extends IssueActivity {
+  number: number;
+  title: string;
+  pull_request?: unknown;
+}
+
 interface CachedPage {
   etag: string;
   items: unknown[];
@@ -41,6 +60,8 @@ interface CachedPage {
 
 const DISCOVERY_EVERY_MS = 10 * 60_000;
 const MAX_PAGES = 10;
+const ISSUE_COMMENTS_ROUTE = 'GET /repos/{owner}/{repo}/issues/comments';
+const ISSUES_ROUTE = 'GET /repos/{owner}/{repo}/issues';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const isPattern = (p: string) => /[*?]/.test(p);
 
@@ -138,6 +159,27 @@ export class RepoWatcher {
       const error = status === 404 ? 'not found, or this login has no access' : err instanceof Error ? err.message : String(err);
       this.status.set(repo.toLowerCase(), { repo, ok: false, error, openPrs: 0, requestingYou: 0, checkedAt: new Date().toISOString() });
       throw err;
+    }
+  }
+
+  issueComments(repo: string, since: string): Promise<IssueComment[]> {
+    return this.list(ISSUE_COMMENTS_ROUTE, { ...splitRepo(repo), since, sort: 'updated', direction: 'asc' });
+  }
+
+  issuesSince(repo: string, since: string): Promise<Issue[]> {
+    return this.list(ISSUES_ROUTE, { ...splitRepo(repo), since, state: 'all', sort: 'updated', direction: 'asc' });
+  }
+
+  // Once the cursor moves, the old URLs won't be requested again.
+  forgetQuestionPages(repo: string, keepSince: string) {
+    const repoKey = repo.toLowerCase();
+    for (const route of [ISSUE_COMMENTS_ROUTE, ISSUES_ROUTE]) {
+      const prefix = `${route} `;
+      for (const key of this.pages.keys()) {
+        if (!key.startsWith(prefix)) continue;
+        const { owner, repo: name, since } = JSON.parse(key.slice(prefix.length));
+        if (since !== keepSince && `${owner}/${name}`.toLowerCase() === repoKey) this.pages.delete(key);
+      }
     }
   }
 

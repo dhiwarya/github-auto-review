@@ -169,6 +169,24 @@ CREATE TABLE IF NOT EXISTS pull_requests (
   PRIMARY KEY (repo, number)
 );
 
+CREATE TABLE IF NOT EXISTS questions (
+  id INTEGER PRIMARY KEY,
+  repo TEXT NOT NULL COLLATE NOCASE,
+  number INTEGER NOT NULL,
+  is_pr INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL,
+  comment_id INTEGER,
+  author TEXT NOT NULL,
+  url TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL,
+  asked_at TEXT NOT NULL,
+  detected_at TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'detected'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS questions_comment ON questions (repo, comment_id) WHERE comment_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS questions_issue ON questions (repo, number) WHERE source = 'issue';
+
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
   value TEXT

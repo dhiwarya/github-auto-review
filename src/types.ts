@@ -432,8 +432,27 @@ export interface PrRow {
   job: { id: number; kind: JobKind; finishedAt: string | null; counts: Record<Severity, number> };
 }
 
+export type QuestionState = 'detected';
+
+export interface Question {
+  id: number;
+  repo: string;
+  number: number;
+  is_pr: number;
+  source: 'comment' | 'issue';
+  comment_id: number | null;
+  author: string;
+  url: string;
+  title: string;
+  body: string;
+  asked_at: string;
+  detected_at: string;
+  state: QuestionState;
+}
+
 export type StreamMessage =
   | { type: 'prs' } // a reviewed PR's status changed
+  | { type: 'questions' }
   | { type: 'job'; job: Job }
   | { type: 'steps'; jobId: number } // a model run of this job did something
   | { type: 'overview'; overview: Overview };

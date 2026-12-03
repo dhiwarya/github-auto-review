@@ -14,6 +14,7 @@ import type { GitHub } from '../github/client.ts';
 import { getPr } from '../github/prs.ts';
 import type { Poller } from '../jobs/poller.ts';
 import type { PrTracker } from '../jobs/prs.ts';
+import type { QuestionWatcher } from '../jobs/questions.ts';
 import type { Worker } from '../jobs/worker.ts';
 import type { Router } from '../llm/router.ts';
 import { PostRefused, type ReviewPipeline } from '../review/pipeline.ts';
@@ -36,6 +37,7 @@ interface Deps {
   context: ContextStore;
   cache: RepoCache;
   prs: PrTracker;
+  questions: QuestionWatcher;
 }
 
 // Uploaded context: markdown and plain text, up to 20 MB and 3,000 files at a time.
@@ -133,6 +135,8 @@ export async function startServer(deps: Deps) {
 
   // Every reviewed PR: your review as it stands on GitHub, the PR's state, and auto-merge.
   app.get('/api/prs', async () => deps.prs.rows());
+
+  app.get('/api/questions', async () => deps.questions.rows());
 
   // Hold or resume auto-merge for one PR. Resuming also retries a failed merge.
   app.post<{ Body: { repo?: unknown; number?: unknown; hold?: unknown } }>('/api/prs/hold', async (req, reply) => {

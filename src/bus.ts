@@ -15,6 +15,10 @@ class Bus extends EventEmitter {
     this.emit('message', { type: 'prs' } satisfies StreamMessage);
   }
 
+  questionsChanged() {
+    this.emit('message', { type: 'questions' } satisfies StreamMessage);
+  }
+
   // The overview is rebuilt by the server on demand; this only says "it changed".
   overviewChanged() {
     this.emit('overview');

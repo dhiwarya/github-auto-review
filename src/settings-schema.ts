@@ -75,6 +75,8 @@ export const RepoSchema = z.object({
       deleteBranch: z.boolean().default(false),
     })
     .prefault({}),
+  // Record new issues and conversation comments that mention you, so you can see what was asked.
+  answers: z.object({ enabled: z.boolean().default(false) }).prefault({}),
   // A PR carries one of these at a time. "reviewing" stays while your draft is unsubmitted.
   labels: z
     .object({

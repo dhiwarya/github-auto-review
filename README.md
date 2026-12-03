@@ -297,6 +297,10 @@ Codex runs each command in a read-only, offline sandbox, which needs Linux names
 
 The keep rate is learned automatically. After you submit a draft, the app checks which of its comments you kept, edited or deleted.
 
+### Questions (in progress)
+
+Turn on Questions for a repo to watch for new issues and comments in issue and PR conversations that @mention you. For now, the app records them at `/api/questions`. A later version will draft answers for you to post. The app checks each enabled repo at most once a minute and uses GitHub's free "not modified" responses when nothing changes.
+
 ## Settings
 
 Everything is set on the dashboard's **Settings** page and stored in the app's database (`data/reviewer.sqlite`). A save is checked as a whole and applies without a restart. A review keeps the settings its repo had when it started; model and review-budget changes apply to new jobs, while stricter approval restrictions also apply before posting.
@@ -312,6 +316,7 @@ Settings come in two parts.
 | | How reviews are posted | Draft |
 | | Approve PRs that have no blockers | On: always with no findings open; with findings, when confidence is at least high |
 | Auto-merge | Merge approved PRs | Off; when on: squash, 10 minutes after the approval, branch kept |
+| Questions | Watch for questions that @mention you | Off |
 | Reviews | Review profile | Standard; select Strict for independent review and required coverage |
 | | After the author pushes new commits | Check the fixes (one run); a full review after a big change or a rebase |
 | | Code / Security / Consistency | All on |
