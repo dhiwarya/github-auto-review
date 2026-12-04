@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { HistoryPage, Job, Overview, StreamMessage } from '../../src/types.ts';
 
 export async function getJson<T>(path: string): Promise<T> {
@@ -31,12 +31,38 @@ export const postJson = <T = unknown>(path: string, body: unknown = {}) => sendJ
 
 type Listener = (msg: StreamMessage) => void;
 const listeners = new Set<Listener>();
+const resyncListeners = new Set<() => void>();
+const INITIAL_RECONNECT_DELAY_MS = 2000;
 let source: EventSource | null = null;
+let needsResync = false;
+let reconnectTimer: number | null = null;
+let reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
 
 function ensureStream() {
-  if (source) return;
-  source = new EventSource('/api/stream');
-  source.onmessage = (e) => {
+  if (source || reconnectTimer !== null) return;
+  const stream = new EventSource('/api/stream');
+  source = stream;
+  stream.onerror = () => {
+    if (source !== stream) return;
+    needsResync = true;
+    if (stream.readyState !== EventSource.CLOSED) return;
+
+    stream.close();
+    source = null;
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      ensureStream();
+    }, reconnectDelayMs);
+    reconnectDelayMs = Math.min(reconnectDelayMs * 2, 30_000);
+  };
+  stream.onopen = () => {
+    if (source !== stream) return;
+    reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+    if (!needsResync) return;
+    needsResync = false;
+    for (const resync of resyncListeners) resync();
+  };
+  stream.onmessage = (e) => {
     const msg = JSON.parse(e.data) as StreamMessage;
     for (const l of listeners) l(msg);
   };
@@ -53,11 +79,58 @@ export function useStream(listener: Listener) {
   }, []);
 }
 
+export function useResync(callback: () => void) {
+  const ref = useRef(callback);
+  ref.current = callback;
+  useEffect(() => {
+    ensureStream();
+    const resync = () => ref.current();
+    resyncListeners.add(resync);
+    return () => void resyncListeners.delete(resync);
+  }, []);
+}
+
+export function useLiveReload(load: () => void, { minGapMs }: { minGapMs: number }) {
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const pending = useRef({ stale: false, timer: null as number | null, lastRun: -Infinity });
+
+  const trigger = useCallback(() => {
+    const state = pending.current;
+    state.stale = true;
+    if (document.hidden || state.timer !== null) return;
+
+    const remaining = state.lastRun + minGapMs - performance.now();
+    state.timer = window.setTimeout(() => {
+      state.timer = null;
+      if (document.hidden) return;
+      state.stale = false;
+      state.lastRun = performance.now();
+      loadRef.current();
+    }, remaining > 0 ? Math.ceil(remaining) : 300);
+  }, [minGapMs]);
+
+  useEffect(() => {
+    const state = pending.current;
+    const onVisibilityChange = () => {
+      if (!document.hidden && state.stale) trigger();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (state.timer !== null) window.clearTimeout(state.timer);
+      state.timer = null;
+    };
+  }, [trigger]);
+  useResync(trigger);
+  return trigger;
+}
+
 export function useOverview(): Overview | null {
   const [overview, setOverview] = useState<Overview | null>(null);
-  useEffect(() => {
-    getJson<Overview>('/api/overview').then(setOverview).catch(() => {});
-  }, []);
+  const load = () => getJson<Overview>('/api/overview').then(setOverview).catch(() => {});
+  useEffect(() => void load(), []);
+  useResync(load);
   useStream((m) => m.type === 'overview' && setOverview(m.overview));
   return overview;
 }
@@ -68,11 +141,13 @@ const ACTIVE_STATES = new Set(['queued', 'running', 'waiting']);
 export function useJobs(): { jobs: Job[]; loaded: boolean } {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [loaded, setLoaded] = useState(false);
-  useEffect(() => {
+  const load = () =>
     getJson<Job[]>('/api/jobs?active=1')
-      .then((j) => setJobs(j))
+      .then(setJobs)
+      .catch(() => {})
       .finally(() => setLoaded(true));
-  }, []);
+  useEffect(() => void load(), []);
+  useResync(load);
   useStream((m) => {
     if (m.type !== 'job') return;
     setJobs((prev) => {
@@ -88,7 +163,6 @@ export function useHistory(page: number, size: number): { data: HistoryPage | nu
   const [data, setData] = useState<HistoryPage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [version, setVersion] = useState(0);
-  const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     let live = true;
     getJson<HistoryPage>(`/api/history?page=${page}&size=${size}`)
@@ -96,14 +170,10 @@ export function useHistory(page: number, size: number): { data: HistoryPage | nu
       .catch((e) => live && setError(String(e.message ?? e)));
     return () => void (live = false);
   }, [page, size, version]);
+  const triggerReload = useLiveReload(() => setVersion((v) => v + 1), { minGapMs: 2000 });
   useStream((m) => {
-    if (m.type !== 'job' || ACTIVE_STATES.has(m.job.state) || pending.current) return;
-    pending.current = setTimeout(() => {
-      pending.current = null;
-      setVersion((v) => v + 1);
-    }, 500);
+    if (m.type === 'job' && !ACTIVE_STATES.has(m.job.state)) triggerReload();
   });
-  useEffect(() => () => void (pending.current && clearTimeout(pending.current)), []);
   return { data, error };
 }
 

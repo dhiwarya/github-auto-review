@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { reviewsOf, type Finding, type Job, type JobDetail, type PostPreview, type ReviewMode, type Severity, type RelatedPr } from '../../../src/types.ts';
-import { getJson, postJson, sendJson, useStream, useTick } from '../api.ts';
+import { getJson, postJson, sendJson, useLiveReload, useStream, useTick } from '../api.ts';
 import { clockTime, compact, Progress, SeverityChip, shortSha, StateBadge, timeAgo } from '../ui.tsx';
 import { ProcessView } from './Process.tsx';
 
@@ -241,7 +241,6 @@ export function JobView({ id }: { id: number }) {
   const [showPreview, setShowPreview] = useState(false);
   const [showPost, setShowPost] = useState(false);
   const [recheckError, setRecheckError] = useState<string | null>(null);
-  const refetchTimer = useRef<number | null>(null);
 
   const recheck = () => {
     setRecheckError(null);
@@ -262,18 +261,15 @@ export function JobView({ id }: { id: number }) {
   }, [id]);
 
   useEffect(load, [load]);
+  const triggerReload = useLiveReload(load, { minGapMs: 3000 });
   useStream((m) => {
     if (m.type === 'steps' && m.jobId === id) {
-      // A model run did something: refetch, debounced, to show it in the log.
-      if (refetchTimer.current) clearTimeout(refetchTimer.current);
-      refetchTimer.current = window.setTimeout(load, 400);
+      triggerReload();
       return;
     }
     if (m.type !== 'job' || m.job.id !== id) return;
     setDetail((d) => (d ? { ...d, job: m.job } : d));
-    // Findings and events change alongside the job; refetch them, debounced.
-    if (refetchTimer.current) clearTimeout(refetchTimer.current);
-    refetchTimer.current = window.setTimeout(load, 400);
+    triggerReload();
   });
 
   if (error) return <p className="error">{error}</p>;

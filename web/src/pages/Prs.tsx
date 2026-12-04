@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { MyReview, PrRow } from '../../../src/types.ts';
-import { getJson, postJson, useStream, useTick } from '../api.ts';
+import { getJson, postJson, useLiveReload, useStream, useTick } from '../api.ts';
 import { Segmented } from './SettingsControls.tsx';
 import { clockTime, Pager, scrollToSection, SeverityCounts, timeAgo } from '../ui.tsx';
 
@@ -40,9 +40,10 @@ function usePrs() {
       .catch((e) => setError(String(e.message ?? e)))
       .finally(() => setLoaded(true));
   useEffect(() => void load(), []);
+  const triggerReload = useLiveReload(load, { minGapMs: 5000 });
   // A PR changed on GitHub, or a review finished.
   useStream((m) => {
-    if (m.type === 'prs' || (m.type === 'job' && m.job.state === 'done')) void load();
+    if (m.type === 'prs' || (m.type === 'job' && m.job.state === 'done')) triggerReload();
   });
   return { prs, loaded, error, reload: load };
 }

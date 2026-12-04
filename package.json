@@ -11,7 +11,7 @@
     "start": "node src/index.ts",
     "dev": "node --watch src/index.ts",
     "dev:web": "vite --config web/vite.config.ts",
-    "build": "vite build --config web/vite.config.ts",
+    "build": "vite build --config web/vite.config.ts && node scripts/precompress.ts",
     "typecheck": "tsc -p tsconfig.json && tsc -p web/tsconfig.json",
     "test": "node --test test/*.test.ts",
     "eval:strict": "node scripts/evaluate-reviews.ts",

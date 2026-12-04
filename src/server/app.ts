@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { brotliCompress, constants, gzip } from 'node:zlib';
 import fastifyStatic from '@fastify/static';
 import Fastify from 'fastify';
 import { bus } from '../bus.ts';
@@ -46,6 +48,21 @@ const UPLOAD_FILES = 3000;
 const UPLOADABLE = /\.(md|mdx|markdown|txt)$/i;
 
 const WEB_DIST = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../web/dist');
+const brotliAsync = promisify(brotliCompress);
+const gzipAsync = promisify(gzip);
+
+function acceptedCompression(header: string): 'br' | 'gzip' | undefined {
+  const accepted = new Map<string, boolean>();
+  for (const entry of header.toLowerCase().split(',')) {
+    const [coding, ...params] = entry.split(';').map((part) => part.trim());
+    const weight = params.find((param) => param.startsWith('q='));
+    const quality = weight === undefined ? 1 : Number(weight.slice(2));
+    accepted.set(coding, quality > 0 && quality <= 1);
+  }
+  const wildcard = accepted.get('*');
+  if (accepted.get('br') ?? wildcard) return 'br';
+  if (accepted.get('gzip') ?? wildcard) return 'gzip';
+}
 
 export function overview({ cfg, db, gh, router, worker, poller }: Deps): Overview {
   const counts = { queued: 0, running: 0, waiting: 0, done: 0, failed: 0, cancelled: 0, skipped: 0 } as Record<JobState, number>;
@@ -80,7 +97,7 @@ function parsePrRef(input: string): { repo: string; number: number } | null {
   return short ? { repo: short[1], number: Number(short[2]) } : null;
 }
 
-export async function startServer(deps: Deps) {
+export async function startServer(deps: Deps, webDist = WEB_DIST) {
   const { cfg, db, gh, worker, poller } = deps;
   // The dashboard holds a live-updates connection open; closing must not wait for it.
   const app = Fastify({ logger: false, forceCloseConnections: true });
@@ -93,6 +110,27 @@ export async function startServer(deps: Deps) {
     const hostname = (req.headers.host ?? '').replace(/:\d+$/, '').toLowerCase();
     if (!allowed.has(hostname)) return reply.code(403).send({ error: 'forbidden host' });
     if (req.method !== 'GET' && req.headers['x-auto-reviewer'] !== '1') return reply.code(403).send({ error: 'missing header' });
+  });
+
+  app.addHook('onSend', async (req, reply, payload) => {
+    if (!req.url.startsWith('/api/') || req.url.split('?', 1)[0] === '/api/stream') return payload;
+    if (typeof payload !== 'string' && !Buffer.isBuffer(payload)) return payload;
+    if (Buffer.byteLength(payload) < 1024 || reply.hasHeader('content-encoding')) return payload;
+    const contentType = String(reply.getHeader('content-type') ?? '');
+    if (!/^application\/(?:[^;\s/]+\+)?json(?:\s*;|$)/i.test(contentType)) return payload;
+
+    const vary = String(reply.getHeader('vary') ?? '');
+    if (!vary.toLowerCase().split(',').some((field) => ['accept-encoding', '*'].includes(field.trim()))) {
+      reply.header('vary', vary ? `${vary}, accept-encoding` : 'accept-encoding');
+    }
+    const encoding = acceptedCompression(req.headers['accept-encoding'] ?? '');
+    if (!encoding) return payload;
+    const compressed = encoding === 'br'
+      ? await brotliAsync(payload, { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } })
+      : await gzipAsync(payload, { level: 6 });
+    reply.header('content-encoding', encoding);
+    reply.removeHeader('content-length');
+    return compressed;
   });
 
   app.get('/api/overview', async () => overview(deps));
@@ -310,11 +348,18 @@ export async function startServer(deps: Deps) {
     });
   });
 
-  if (fs.existsSync(WEB_DIST)) {
-    await app.register(fastifyStatic, { root: WEB_DIST });
+  if (fs.existsSync(webDist)) {
+    const assets = path.join(webDist, 'assets') + path.sep;
+    await app.register(fastifyStatic, {
+      root: webDist,
+      preCompressed: true,
+      setHeaders(reply, filename) {
+        reply.header('cache-control', filename.startsWith(assets) ? 'public, max-age=31536000, immutable' : 'no-cache');
+      },
+    });
     app.setNotFoundHandler((req, reply) => {
       if (req.url.startsWith('/api/')) return reply.code(404).send({ error: 'not found' });
-      return reply.sendFile('index.html');
+      return reply.header('cache-control', 'no-cache').sendFile('index.html');
     });
   } else {
     app.get('/', async (_req, reply) => reply.type('text/plain').send('Dashboard not built yet. Run `npm run build`, then restart.'));

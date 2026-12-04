@@ -3,12 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { bus } from '../src/bus.ts';
 import { Db } from '../src/db.ts';
 import type { GitHub } from '../src/github/client.ts';
 import type { OpenPr } from '../src/github/watch.ts';
 import { branchExcluded, fetchPr, mergePlan, PrTracker, type PrRecord } from '../src/jobs/prs.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { RepoSchema } from '../src/settings-schema.ts';
+import type { StreamMessage } from '../src/types.ts';
 import { setRepo } from './helpers.ts';
 
 const HEAD = 'a'.repeat(40);
@@ -257,6 +259,35 @@ describe('keeping reviewed PRs up to date, and merging them', () => {
     db.run(`UPDATE pull_requests SET checked_at = ?`, minutesAgo(61));
     await tracker.refresh(new Map());
     assert.equal(calls.get, 2);
+  });
+
+  it('announces new or changed PR rows but stays quiet after an unchanged recheck', async (t) => {
+    const reviews = [review('me', 'APPROVED')];
+    const { gh, calls } = fakeGitHub({ mergeable_state: 'blocked' }, reviews);
+    const tracker = new PrTracker(gh, cfg, db);
+    let announcements = 0;
+    const onMessage = (message: StreamMessage) => {
+      if (message.type === 'prs') announcements++;
+    };
+    bus.on('message', onMessage);
+    t.after(() => { bus.off('message', onMessage); });
+
+    await tracker.refresh(open());
+    assert.equal(announcements, 1, 'the first stored row is a change');
+
+    const stale = minutesAgo(2);
+    db.run('UPDATE pull_requests SET checked_at = ?', stale);
+    await tracker.refresh(open());
+    assert.equal(calls.get, 2, 'the waiting PR was re-read');
+    assert.ok(tracker.rows()[0].checkedAt! > stale, 'the check time was saved');
+    assert.equal(announcements, 1, 'only the check time changed');
+
+    reviews.push(review('me', 'CHANGES_REQUESTED'));
+    db.run('UPDATE pull_requests SET checked_at = ?', stale);
+    await tracker.refresh(open());
+    assert.equal(calls.get, 3);
+    assert.equal(tracker.rows()[0].review, 'changes_requested');
+    assert.equal(announcements, 2, 'the review changed');
   });
 
   it("doesn't retry a PR it can't read on every check", async () => {

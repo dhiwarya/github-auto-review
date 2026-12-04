@@ -229,8 +229,7 @@ export class PrTracker {
 
     for (const t of due.slice(0, MAX_REFRESH)) {
       try {
-        this.save(await fetchPr(this.gh, t.repo, t.number));
-        changed = true;
+        if (this.save(await fetchPr(this.gh, t.repo, t.number))) changed = true;
       } catch (err) {
         if (rateLimited(err)) throw err;
         this.failedAt.set(`${t.repo}#${t.number}`.toLowerCase(), Date.now());
@@ -251,14 +250,17 @@ export class PrTracker {
     return mergePlan(row, this.cfg.forRepo(row.repo), this.gh.me);
   }
 
-  private save(r: Omit<PrRecord, 'hold' | 'merge_note' | 'merge_failed_sha' | 'merge_failed_at'>) {
+  private save(r: Omit<PrRecord, 'hold' | 'merge_note' | 'merge_failed_sha' | 'merge_failed_at'>): boolean {
     const cols = Object.keys(r) as (keyof typeof r)[];
-    const updates = cols.filter((c) => c !== 'repo' && c !== 'number').map((c) => `${c} = excluded.${c}`).join(', ');
+    const updatedCols = cols.filter((c) => c !== 'repo' && c !== 'number');
+    const updates = updatedCols.map((c) => `${c} = excluded.${c}`).join(', ');
+    const previous = this.record(r.repo, r.number);
     this.db.run(
       `INSERT INTO pull_requests (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})
        ON CONFLICT (repo, number) DO UPDATE SET ${updates}`,
       ...cols.map((c) => r[c]),
     );
+    return !previous || updatedCols.some((c) => c !== 'checked_at' && previous[c] !== r[c]);
   }
 
   private note(row: PrRecord, message: string, level: 'info' | 'warn' = 'info') {
