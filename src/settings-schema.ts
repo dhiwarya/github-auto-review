@@ -69,6 +69,9 @@ export const RepoSchema = z.object({
     .object({
       enabled: z.boolean().default(false),
       method: z.enum(['squash', 'merge', 'rebase']).default('squash'),
+      // Base branches whose PRs are never auto-merged. Use names or patterns such as release/*.
+      // An empty list allows auto-merge into any base branch.
+      excludeBranches: z.array(z.string().trim().min(1)).default(['main', 'dev']),
       // How long to wait after the approval, so there is time to hold it from the dashboard.
       delayMin: int(0, 1440).default(10),
       // Delete the PR's branch after merging, when it's in the same repo.

@@ -180,6 +180,8 @@ Off by default, and set per repo. When it's on, the app merges a PR once all of 
 - GitHub says it can merge: required checks passed, branch rules met, no conflicts. A check that is failing or still running holds it, even one that isn't required.
 - The wait after the approval is over (10 minutes by default), and you haven't held the PR.
 
+PRs into excluded base branches are never auto-merged. The default list is `main` and `dev`. The list accepts branch names and patterns such as `release/*`. An empty list allows auto-merge into any base branch.
+
 The app merges only the commit that was approved: if a push lands in between, GitHub refuses the merge. It never merges during a dry run, a draft PR, or a PR in a repo that is switched off. If GitHub refuses, the reason shows on the Pull requests page and the app tries again after 30 minutes, or sooner when the PR changes. The method (squash, merge commit or rebase) is set per repo, and the branch can be deleted afterwards. Merging needs write access: for a fine-grained token, Contents: write.
 
 ## Safety model
@@ -315,7 +317,7 @@ Settings come in two parts.
 | Posting to GitHub | Dry run | On |
 | | How reviews are posted | Draft |
 | | Approve PRs that have no blockers | On: always with no findings open; with findings, when confidence is at least high |
-| Auto-merge | Merge approved PRs | Off; when on: squash, 10 minutes after the approval, branch kept |
+| Auto-merge | Merge approved PRs | Off. When enabled, the defaults are squash, a 10-minute wait after approval, keeping the branch, and skipping PRs into `main` and `dev` |
 | Questions | Watch for questions that @mention you | Off |
 | Reviews | Review profile | Standard; select Strict for independent review and required coverage |
 | | After the author pushes new commits | Check the fixes (one run); a full review after a big change or a rebase |

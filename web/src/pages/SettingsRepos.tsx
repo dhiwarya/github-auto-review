@@ -276,6 +276,13 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
                 ]}
               />
             </Field>
+            <Field
+              label="Don't auto-merge PRs into"
+              hint="Base branches, one per line. Patterns such as release/* work. Leave empty to auto-merge into any branch."
+              error={err('merge.excludeBranches')}
+            >
+              <ListInput value={repo.merge.excludeBranches} onChange={(v) => set((r) => void (r.merge.excludeBranches = v))} />
+            </Field>
             <Field label="Wait after the approval" hint="Time to hold it from the Pull requests page before it merges. 0 merges as soon as GitHub allows." error={err('merge.delayMin')}>
               <NumberInput value={repo.merge.delayMin} min={0} max={1440} suffix="minutes" onChange={(v) => set((r) => void (r.merge.delayMin = v))} />
             </Field>

@@ -6,8 +6,9 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { Db } from '../src/db.ts';
 import type { GitHub } from '../src/github/client.ts';
 import type { OpenPr } from '../src/github/watch.ts';
-import { fetchPr, mergePlan, PrTracker, type PrRecord } from '../src/jobs/prs.ts';
+import { branchExcluded, fetchPr, mergePlan, PrTracker, type PrRecord } from '../src/jobs/prs.ts';
 import { SettingsStore } from '../src/settings.ts';
+import { RepoSchema } from '../src/settings-schema.ts';
 import { setRepo } from './helpers.ts';
 
 const HEAD = 'a'.repeat(40);
@@ -20,7 +21,9 @@ const record = (over: Partial<PrRecord> = {}): PrRecord => ({
   mergeable_state: 'clean', gh_updated_at: 't1', checked_at: new Date().toISOString(), merged_at: null, merged_by: null, hold: 0, merge_note: null,
   merge_failed_sha: null, merge_failed_at: null, ...over,
 });
-const on = { enabled: true, dryRun: false, merge: { enabled: true, method: 'squash' as const, delayMin: 10, deleteBranch: false } };
+const on: Parameters<typeof mergePlan>[1] = {
+  enabled: true, dryRun: false, merge: { enabled: true, method: 'squash', delayMin: 10, deleteBranch: false, excludeBranches: [] },
+};
 const plan = (over: Partial<PrRecord> = {}, s = on) => mergePlan(record(over), s, 'me');
 
 describe('when auto-merge merges', () => {
@@ -31,6 +34,30 @@ describe('when auto-merge merges', () => {
     assert.equal(waiting.status, 'waiting');
     assert.ok(Date.parse(waiting.at!) > Date.now(), 'says when it will merge');
     assert.equal(plan({ mergeable_state: 'has_hooks' }).go, true);
+  });
+
+  it('excludes main and dev by default and still merges into feature branches', () => {
+    const settings = RepoSchema.parse({ repo: 'acme/api', dryRun: false, merge: { enabled: true } });
+    for (const base_ref of ['main', 'dev']) {
+      assert.deepEqual(plan({ base_ref }, settings), { status: 'off', note: `Auto-merge is off for PRs into ${base_ref}`, at: null, go: false });
+    }
+    assert.deepEqual(plan({ base_ref: 'feature/x' }, settings), { status: 'waiting', note: 'Merging', at: null, go: true });
+  });
+
+  it('allows merging into main when the exclusion list is empty', () => {
+    const settings = RepoSchema.parse({ repo: 'acme/api', dryRun: false, merge: { enabled: true, excludeBranches: [] } });
+    assert.deepEqual(plan({ base_ref: 'main' }, settings), { status: 'waiting', note: 'Merging', at: null, go: true });
+  });
+
+  it('matches branch patterns case-sensitively', () => {
+    const settings = { ...on, merge: { ...on.merge, excludeBranches: ['release/*'] } };
+    assert.deepEqual(plan({ base_ref: 'release/1.2' }, settings), { status: 'off', note: 'Auto-merge is off for PRs into release/1.2', at: null, go: false });
+    assert.equal(plan({ base_ref: 'release' }, settings).go, true);
+    assert.equal(plan({ base_ref: 'Release/1.2' }, settings).go, true);
+  });
+
+  it('does not exclude a PR with an empty base branch', () => {
+    assert.equal(branchExcluded('', ['main']), false);
   });
 
   it('never merges when it is off, a dry run, held, or not approved on the latest commit', () => {
@@ -142,7 +169,7 @@ describe('keeping reviewed PRs up to date, and merging them', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prr-prs-'));
     db = new Db(dir);
     cfg = new SettingsStore(db);
-    setRepo(cfg, 'acme/api', { dryRun: false, mode: 'publish', merge: { enabled: true, method: 'rebase', delayMin: 0, deleteBranch: true } });
+    setRepo(cfg, 'acme/api', { dryRun: false, mode: 'publish', merge: { enabled: true, method: 'rebase', delayMin: 0, deleteBranch: true, excludeBranches: [] } });
     const job = db.insertJob({
       repo: 'acme/api', pr_number: 1, pr_title: 'Fix', pr_url: 'u', author: 'author', head_sha: HEAD, base_sha: 'b'.repeat(40),
       since_sha: null, mode: 'publish', source: 'request', dry_run: 0, state: 'queued', additions: 1, deletions: 0, changed_files: 1,

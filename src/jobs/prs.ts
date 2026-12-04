@@ -7,6 +7,7 @@
 // checks finishing don't change the PR, so those are looked at once a minute. PRs in a repo
 // that is no longer watched are looked up once an hour while open.
 
+import picomatch from 'picomatch';
 import { bus } from '../bus.ts';
 import { nowIso, type Db } from '../db.ts';
 import { errorText, httpStatus, rateLimited, splitRepo, type GitHub } from '../github/client.ts';
@@ -74,6 +75,10 @@ export interface MergePlan {
   go: boolean;
 }
 
+export function branchExcluded(base: string, patterns: string[]): boolean {
+  return base !== '' && patterns.some((pattern) => picomatch.isMatch(base, pattern));
+}
+
 // What auto-merge does with this PR right now. Pure, so it can be shown on the dashboard
 // and tested; the PR is read fresh from GitHub before an actual merge.
 export function mergePlan(r: PrRecord, s: Pick<RepoSettings, 'enabled' | 'dryRun' | 'merge'>, me: string, now = Date.now()): MergePlan {
@@ -86,6 +91,7 @@ export function mergePlan(r: PrRecord, s: Pick<RepoSettings, 'enabled' | 'dryRun
   if (!s.merge.enabled) return plan('off', '');
   if (!s.enabled) return plan('off', 'Reviews are switched off for this repo');
   if (s.dryRun) return plan('off', 'Not during a dry run');
+  if (branchExcluded(r.base_ref, s.merge.excludeBranches)) return plan('off', `Auto-merge is off for PRs into ${r.base_ref}`);
   if (r.hold) return plan('held', 'Held from the dashboard');
   if (r.my_review === 'CHANGES_REQUESTED') return plan('none', '');
   if (r.my_review !== 'APPROVED') return plan('none', 'Needs your approval');

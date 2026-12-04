@@ -138,7 +138,7 @@ export function PrsPage() {
     setPage(p);
     scrollToSection('reviewed-prs');
   };
-  const anyMerge = prs.some((p) => p.merge.status !== 'off');
+  const anyMerge = prs.some((p) => p.merge.status !== 'off' || p.merge.note !== '');
 
   return (
     <div className="stack">
