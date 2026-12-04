@@ -87,9 +87,17 @@ function groupedBy(db: Db, field: 'repo' | 'author'): LeaderboardRow[] {
     WHERE j.state = 'done'
     GROUP BY j.${field}, j.repo, j.pr_number`);
 
-  const rows = new Map<string, { prs: number; reviews: number; findings: number; blockers: number; clean: number; security: number; requirement: number; kept: number; deleted: number }>();
+  const usageByGroup = db.all<{ key: string; tokens: number }>(`
+    SELECT j.${field} AS key,
+      SUM(COALESCE(r.input_tokens, 0) + COALESCE(r.output_tokens, 0)) AS tokens
+    FROM runs r JOIN jobs j ON j.id = r.job_id
+    GROUP BY j.${field}`);
+  const tokensByKey = new Map(usageByGroup.map((r) => [r.key, r.tokens]));
+
+  const emptyReviewTotals = { prs: 0, reviews: 0, findings: 0, blockers: 0, clean: 0, security: 0, requirement: 0, kept: 0, deleted: 0 };
+  const rows = new Map<string, typeof emptyReviewTotals>();
   for (const p of perPr) {
-    const r = rows.get(p.key) ?? { prs: 0, reviews: 0, findings: 0, blockers: 0, clean: 0, security: 0, requirement: 0, kept: 0, deleted: 0 };
+    const r = rows.get(p.key) ?? { ...emptyReviewTotals };
     r.prs++;
     r.reviews += p.reviews;
     r.findings += p.findings;
@@ -101,22 +109,28 @@ function groupedBy(db: Db, field: 'repo' | 'author'): LeaderboardRow[] {
     if (p.serious === 0) r.clean++;
     rows.set(p.key, r);
   }
-  return [...rows.entries()].map(([key, r]) => ({
-    key,
-    prs: r.prs,
-    reviews: r.reviews,
-    clean_rate: ratio(r.clean, r.prs),
-    findings_per_pr: ratio(r.findings, r.prs),
-    blockers: r.blockers,
-    security: r.security,
-    requirement: r.requirement,
-    keep_rate: ratio(r.kept, r.kept + r.deleted),
-  }));
+  const keys = new Set([...rows.keys(), ...tokensByKey.keys()]);
+  return [...keys].map((key) => {
+    const r = rows.get(key) ?? emptyReviewTotals;
+    return {
+      key,
+      prs: r.prs,
+      reviews: r.reviews,
+      tokens: tokensByKey.get(key) ?? 0,
+      clean_rate: ratio(r.clean, r.prs),
+      findings_per_pr: ratio(r.findings, r.prs),
+      blockers: r.blockers,
+      security: r.security,
+      requirement: r.requirement,
+      keep_rate: ratio(r.kept, r.kept + r.deleted),
+    };
+  });
 }
 
 const groupedColumns: Leaderboard['columns'] = [
   { key: 'prs', label: 'PRs', format: 'num' },
   { key: 'reviews', label: 'Reviews', hint: 'Including follow-ups after new commits', format: 'num' },
+  { key: 'tokens', label: 'Tokens', hint: 'Input and output, all model runs, including cancelled and failed reviews', format: 'tokens' },
   { key: 'clean_rate', label: 'Clean PRs', hint: 'PRs with no blocker or major finding', format: 'pct' },
   { key: 'findings_per_pr', label: 'Findings / PR', format: 'num' },
   { key: 'blockers', label: 'Blockers', format: 'num' },

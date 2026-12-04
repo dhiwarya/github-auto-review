@@ -299,6 +299,8 @@ The browser caches dashboard files, and the server compresses larger files and J
   - **Repos:** clean-PR rate, findings per PR, blockers, security findings, requirement gaps.
   - **Authors:** the same metrics per author. They stay on your machine.
 
+  Authors and Repos also show the total model tokens their reviews used, counting every model run, including cancelled and failed reviews.
+
 The keep rate is learned automatically. After you submit a draft, the app checks which of its comments you kept, edited or deleted.
 
 ### Questions (in progress)

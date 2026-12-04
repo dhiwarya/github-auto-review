@@ -14,20 +14,20 @@ const TABS: { kind: LeaderboardKind; label: string; blurb: string; keyLabel: str
   {
     kind: 'repos',
     label: 'Repos',
-    blurb: 'Where the risk is. Clean PRs had no blocker or major finding.',
+    blurb: 'Where the risk is. Clean PRs had no blocker or major finding. Tokens count every model run of its reviews.',
     keyLabel: 'Repository',
     defaultSort: 'blockers',
   },
   {
     kind: 'authors',
     label: 'Authors',
-    blurb: 'Whose PRs come through clean. Only visible here, on your machine.',
+    blurb: 'Whose PRs come through clean, and how many model tokens their reviews used. Only visible here, on your machine.',
     keyLabel: 'Author',
     defaultSort: 'clean_rate',
   },
 ];
 
-function fmt(value: string | number | null, format?: 'pct' | 'num' | 'ms' | 'tokens') {
+function fmt(value: string | number | null, format?: Leaderboard['columns'][number]['format']) {
   if (value === null || value === undefined) return '—';
   if (typeof value === 'string') return value;
   if (format === 'pct') return `${Math.round(value * 100)}%`;
