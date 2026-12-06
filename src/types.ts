@@ -415,6 +415,8 @@ export interface PrRow {
   state: 'open' | 'merged' | 'closed' | 'unknown';
   draft: boolean;
   review: MyReview;
+  // When your current approval was submitted. Null unless the review is an approval.
+  approvedAt: string | null;
   // Your approval or change request is on an older commit than the PR's latest.
   reviewOutdated: boolean;
   // You also have a draft review waiting to be submitted.

@@ -340,6 +340,7 @@ export class PrTracker {
         state: r?.state ?? 'unknown',
         draft: r?.draft === 1,
         review,
+        approvedAt: review === 'approved' ? r?.my_review_at ?? null : null,
         reviewOutdated: !!r && (review === 'approved' || review === 'changes_requested') && !!r.my_review_sha && r.my_review_sha !== r.head_sha,
         pendingDraft: r?.my_pending === 1 && review !== 'draft',
         changesBy: r ? list(r.changes_by) : [],

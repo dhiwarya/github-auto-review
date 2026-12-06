@@ -286,7 +286,7 @@ Codex runs each command in a read-only, offline sandbox, which needs Linux names
 
 The browser caches dashboard files, and the server compresses larger files and JSON API responses so the dashboard loads quickly over a slow link.
 
-- **Queue:** live progress of running reviews, queued and waiting work, history, and a box to review any allowlisted PR on demand.
+- **Queue:** live progress of running reviews, queued and waiting work, history, and a box to review any allowlisted PR on demand. The main page has an **Approved, not merged** tab listing the PRs you approved that aren't merged yet and why, such as auto-merge being off for the target branch, the PR branch being behind the base branch, or required checks still running.
 - **Pull requests:** every PR with a finished review: your review as it stands on GitHub (approved, changes requested, commented, or a draft not submitted yet), whether it's on the latest commit, other reviewers' change requests, whether the PR is open, merged or closed, and what auto-merge is doing. You can hold or resume auto-merge for any PR. The status comes from GitHub, so a review you submitted or changed by hand shows up too. A PR is checked again only when GitHub's open-PR list shows it changed, which the app fetches anyway. PRs waiting on checks are the exception and are checked once a minute. PRs in a repo you no longer watch are looked up once an hour while they're open.
 - **Job page:** the review from start to end, live while it runs:
   - **Evidence:** the diff (which files were in the prompt, too long to send, or excluded), linked issues, mentioned PRs, guidelines, file history and the prompt size.

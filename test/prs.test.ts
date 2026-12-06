@@ -186,7 +186,8 @@ describe('keeping reviewed PRs up to date, and merging them', () => {
   });
 
   it('merges the approved commit with the repo\'s method, then deletes the branch', async () => {
-    const { gh, calls } = fakeGitHub({}, [review('me', 'APPROVED')]);
+    const approval = review('me', 'APPROVED');
+    const { gh, calls } = fakeGitHub({}, [approval]);
     const tracker = new PrTracker(gh, cfg, db);
     await tracker.refresh(open());
     assert.deepEqual(calls.merged, [{ owner: 'acme', repo: 'api', pull_number: 1, sha: HEAD, merge_method: 'rebase' }], 'only the approved commit can be merged');
@@ -195,6 +196,7 @@ describe('keeping reviewed PRs up to date, and merging them', () => {
     assert.equal(row.state, 'merged');
     assert.equal(row.merge.note, 'Merged by auto-merge (rebase)');
     assert.equal(row.review, 'approved');
+    assert.equal(row.approvedAt, approval.submitted_at);
     assert.ok(db.events(jobId).some((e) => e.message === 'Merged by auto-merge (rebase) into main'));
   });
 
@@ -236,7 +238,9 @@ describe('keeping reviewed PRs up to date, and merging them', () => {
     const tracker = new PrTracker(gh, cfg, db);
     await tracker.refresh(open());
     assert.equal(calls.get, 1);
-    assert.equal(tracker.rows()[0].review, 'commented', 'what GitHub shows now, over what was posted');
+    const [row] = tracker.rows();
+    assert.equal(row.review, 'commented', 'what GitHub shows now, over what was posted');
+    assert.equal(row.approvedAt, null);
     await tracker.refresh(open());
     assert.equal(calls.get, 1, 'unchanged: no request');
     await tracker.refresh(open({ updatedAt: 't2' }));

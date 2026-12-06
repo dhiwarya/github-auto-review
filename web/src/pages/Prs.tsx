@@ -27,7 +27,7 @@ const FILTERS: [Filter, string][] = [
 ];
 const matches = (p: PrRow, f: Filter) => f === 'all' || f === p.state || f === p.review || (f === 'open' && p.state === 'unknown');
 
-function usePrs() {
+export function usePrs() {
   const [prs, setPrs] = useState<PrRow[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -77,7 +77,7 @@ function PrState({ p }: { p: PrRow }) {
   );
 }
 
-function AutoMerge({ p, onChange }: { p: PrRow; onChange: () => void }) {
+export function AutoMerge({ p, onChange }: { p: PrRow; onChange: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { status, note, at } = p.merge;

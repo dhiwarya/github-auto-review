@@ -1,11 +1,23 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { REVIEW_TYPES, type Job, type Overview, type RepoSummary, type ReviewType } from '../../../src/types.ts';
 import { postJson, useHistory, useJobs, useTick } from '../api.ts';
 import { entryFor } from '../repos.ts';
 import { clockTime, Pager, Progress, scrollToSection, SeverityCounts, StateBadge, timeAgo } from '../ui.tsx';
+import { AutoMerge, usePrs } from './Prs.tsx';
 
 const ACTIVE = new Set(['running', 'queued', 'waiting']);
 const PAGE_SIZE = 25;
+const TAB_KEY = 'queue-tab';
+type QueueTab = 'approved' | 'history';
+
+function savedTab(): QueueTab | null {
+  try {
+    const tab = localStorage.getItem(TAB_KEY);
+    return tab === 'approved' || tab === 'history' ? tab : null;
+  } catch {
+    return null;
+  }
+}
 
 function modeLabel(j: Job) {
   if (j.dry_run) return 'dry run';
@@ -102,6 +114,31 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
   const { data, error } = useHistory(page, PAGE_SIZE);
   const history = data?.jobs ?? [];
   const total = data?.total ?? 0;
+  const { prs, loaded: prsLoaded, error: prsError, reload } = usePrs();
+  const approved = prs
+    .filter((p) => p.state === 'open' && p.review === 'approved')
+    .sort((a, b) => {
+      if (!a.approvedAt) return b.approvedAt ? 1 : 0;
+      if (!b.approvedAt) return -1;
+      return Date.parse(a.approvedAt) - Date.parse(b.approvedAt);
+    });
+  const [approvedPage, setApprovedPage] = useState(1);
+  const currentApprovedPage = Math.min(approvedPage, Math.max(1, Math.ceil(approved.length / PAGE_SIZE)));
+  const shownApproved = approved.slice((currentApprovedPage - 1) * PAGE_SIZE, currentApprovedPage * PAGE_SIZE);
+  const [selectedTab, setSelectedTab] = useState(savedTab);
+  const defaultTab = prsLoaded && approved.length === 0 ? 'history' : 'approved';
+  const activeTab = selectedTab ?? defaultTab;
+  useEffect(() => {
+    if (prsLoaded && !prsError) setSelectedTab((tab) => tab ?? defaultTab);
+  }, [defaultTab, prsLoaded, prsError]);
+  const pickTab = (tab: QueueTab) => {
+    setSelectedTab(tab);
+    try {
+      localStorage.setItem(TAB_KEY, tab);
+    } catch {
+      // The selected tab still works if storage is unavailable.
+    }
+  };
   const goTo = (p: number) => {
     setPage(p);
     scrollToSection('history');
@@ -140,55 +177,155 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
       </section>
 
       <section id="history">
-        <h2>
-          History {total > 0 && <span className="count">{total}</span>}
-        </h2>
-        {error && <p className="error">{error}</p>}
-        {history.length ? (
-          <div className="table-wrap">
-            <table className="table clickable">
-              <thead>
-                <tr>
-                  <th>Pull request</th>
-                  <th>Author</th>
-                  <th>Result</th>
-                  <th>Findings</th>
-                  <th>Mode</th>
-                  <th>Finished</th>
-                </tr>
-              </thead>
-              <tbody>
-                {history.map((j) => (
-                  <tr key={j.id} onClick={() => (window.location.hash = `#/jobs/${j.id}`)}>
-                    <td>
-                      <a href={`#/jobs/${j.id}`} className="repo">
-                        {j.repo}#{j.pr_number}
-                      </a>
-                      <div className="truncate" title={j.pr_title}>
-                        {j.pr_title}
-                      </div>
-                    </td>
-                    <td>@{j.author}</td>
-                    <td>
-                      <StateBadge state={j.state} />
-                      {(j.state === 'skipped' || j.state === 'failed' || j.state === 'cancelled') && (
-                        <div className="small muted truncate" title={j.error ?? j.skip_reason ?? j.step ?? ''}>
-                          {j.state === 'failed' ? j.error : j.state === 'skipped' ? j.skip_reason : j.step}
-                        </div>
-                      )}
-                    </td>
-                    <td>{j.state === 'done' ? <SeverityCounts counts={j.counts} /> : <span className="muted">—</span>}</td>
-                    <td className="muted">{modeLabel(j)}</td>
-                    <td className="muted nowrap">{timeAgo(j.finished_at ?? j.updated_at)}</td>
+        <nav className="subtabs" role="tablist" aria-label="Queue views">
+          {([
+            ['approved', 'Approved, not merged', approved.length],
+            ['history', 'History', total],
+          ] as const).map(([tab, label, count]) => (
+            <button
+              key={tab}
+              type="button"
+              id={`queue-${tab}-tab`}
+              role="tab"
+              aria-selected={activeTab === tab}
+              aria-controls={`queue-${tab}-panel`}
+              tabIndex={activeTab === tab ? 0 : -1}
+              className={activeTab === tab ? 'active' : ''}
+              onClick={() => pickTab(tab)}
+              onKeyDown={(e) => {
+                let next: QueueTab;
+                switch (e.key) {
+                  case 'ArrowLeft':
+                  case 'ArrowRight':
+                    next = tab === 'approved' ? 'history' : 'approved';
+                    break;
+                  case 'Home':
+                    next = 'approved';
+                    break;
+                  case 'End':
+                    next = 'history';
+                    break;
+                  default:
+                    return;
+                }
+                e.preventDefault();
+                pickTab(next);
+                document.getElementById(`queue-${next}-tab`)?.focus();
+              }}
+            >
+              {label} {count > 0 && <span className="count">{count}</span>}
+            </button>
+          ))}
+        </nav>
+        <div id="queue-approved-panel" role="tabpanel" aria-labelledby="queue-approved-tab" hidden={activeTab !== 'approved'}>
+          {prsError && <p className="error">{prsError}</p>}
+          {shownApproved.length ? (
+            <div className="table-wrap">
+              <table className="table clickable">
+                <thead>
+                  <tr>
+                    <th>Pull request</th>
+                    <th>Author</th>
+                    <th>Approved</th>
+                    <th>Why not merged</th>
+                    <th>Findings</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <p className="empty">{data ? 'Finished reviews will show up here.' : 'Loading…'}</p>
-        )}
-        {data && <Pager page={data.page} size={data.size} total={total} onPage={goTo} label="History pages" />}
+                </thead>
+                <tbody>
+                  {shownApproved.map((p) => (
+                    <tr key={`${p.repo}#${p.number}`} onClick={() => (window.location.hash = `#/jobs/${p.job.id}`)}>
+                      <td>
+                        <a href={p.url} className="repo" target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} title="Open on GitHub">
+                          {p.repo}#{p.number}
+                        </a>
+                        <div className="truncate" title={p.title}>
+                          {p.title}
+                        </div>
+                      </td>
+                      <td>@{p.author}</td>
+                      <td className="muted nowrap">
+                        <a href={`#/jobs/${p.job.id}`} onClick={(e) => e.stopPropagation()} aria-label={`Open review for ${p.repo}#${p.number}`}>
+                          {timeAgo(p.approvedAt)}
+                        </a>
+                        {p.reviewOutdated && <div className="small muted">on an older commit</div>}
+                      </td>
+                      <td>
+                        {p.merge.status === 'off' && !p.merge.note ? (
+                          <span className="muted small">Auto-merge off: merge it on GitHub</span>
+                        ) : (
+                          <AutoMerge p={p} onChange={reload} />
+                        )}
+                      </td>
+                      <td>
+                        <SeverityCounts counts={p.job.counts} />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : !prsLoaded || !prsError ? (
+            <p className="empty">{prsLoaded ? 'Nothing waiting: every PR you approved is merged.' : 'Loading…'}</p>
+          ) : null}
+          <Pager
+            page={currentApprovedPage}
+            size={PAGE_SIZE}
+            total={approved.length}
+            onPage={(p) => {
+              setApprovedPage(p);
+              scrollToSection('history');
+            }}
+            label="Approved pull request pages"
+          />
+        </div>
+        <div id="queue-history-panel" role="tabpanel" aria-labelledby="queue-history-tab" hidden={activeTab !== 'history'}>
+          {error && <p className="error">{error}</p>}
+          {history.length ? (
+            <div className="table-wrap">
+              <table className="table clickable">
+                <thead>
+                  <tr>
+                    <th>Pull request</th>
+                    <th>Author</th>
+                    <th>Result</th>
+                    <th>Findings</th>
+                    <th>Mode</th>
+                    <th>Finished</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.map((j) => (
+                    <tr key={j.id} onClick={() => (window.location.hash = `#/jobs/${j.id}`)}>
+                      <td>
+                        <a href={`#/jobs/${j.id}`} className="repo">
+                          {j.repo}#{j.pr_number}
+                        </a>
+                        <div className="truncate" title={j.pr_title}>
+                          {j.pr_title}
+                        </div>
+                      </td>
+                      <td>@{j.author}</td>
+                      <td>
+                        <StateBadge state={j.state} />
+                        {(j.state === 'skipped' || j.state === 'failed' || j.state === 'cancelled') && (
+                          <div className="small muted truncate" title={j.error ?? j.skip_reason ?? j.step ?? ''}>
+                            {j.state === 'failed' ? j.error : j.state === 'skipped' ? j.skip_reason : j.step}
+                          </div>
+                        )}
+                      </td>
+                      <td>{j.state === 'done' ? <SeverityCounts counts={j.counts} /> : <span className="muted">—</span>}</td>
+                      <td className="muted">{modeLabel(j)}</td>
+                      <td className="muted nowrap">{timeAgo(j.finished_at ?? j.updated_at)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className="empty">{data ? 'Finished reviews will show up here.' : 'Loading…'}</p>
+          )}
+          {data && <Pager page={data.page} size={data.size} total={total} onPage={goTo} label="History pages" />}
+        </div>
       </section>
     </div>
   );
