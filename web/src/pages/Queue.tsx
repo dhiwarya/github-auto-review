@@ -4,11 +4,14 @@ import { postJson, useHistory, useJobs, useTick } from '../api.ts';
 import { entryFor } from '../repos.ts';
 import { clockTime, Pager, Progress, scrollToSection, SeverityCounts, StateBadge, timeAgo } from '../ui.tsx';
 import { AutoMerge, usePrs } from './Prs.tsx';
+import { Segmented } from './SettingsControls.tsx';
 
 const ACTIVE = new Set(['running', 'queued', 'waiting']);
 const PAGE_SIZE = 25;
 const TAB_KEY = 'queue-tab';
+const APPROVED_SORT_KEY = 'approved-sort';
 type QueueTab = 'approved' | 'history';
+type ApprovedSort = 'newest' | 'oldest';
 
 function savedTab(): QueueTab | null {
   try {
@@ -16,6 +19,14 @@ function savedTab(): QueueTab | null {
     return tab === 'approved' || tab === 'history' ? tab : null;
   } catch {
     return null;
+  }
+}
+
+function savedApprovedSort(): ApprovedSort {
+  try {
+    return localStorage.getItem(APPROVED_SORT_KEY) === 'newest' ? 'newest' : 'oldest';
+  } catch {
+    return 'oldest';
   }
 }
 
@@ -115,12 +126,17 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
   const history = data?.jobs ?? [];
   const total = data?.total ?? 0;
   const { prs, loaded: prsLoaded, error: prsError, reload } = usePrs();
+  const [approvedSort, setApprovedSort] = useState(savedApprovedSort);
   const approved = prs
     .filter((p) => p.state === 'open' && p.review === 'approved')
     .sort((a, b) => {
-      if (!a.approvedAt) return b.approvedAt ? 1 : 0;
-      if (!b.approvedAt) return -1;
-      return Date.parse(a.approvedAt) - Date.parse(b.approvedAt);
+      if (a.approvedAt && b.approvedAt) {
+        const byTime = Date.parse(a.approvedAt) - Date.parse(b.approvedAt);
+        if (byTime) return approvedSort === 'newest' ? -byTime : byTime;
+      } else if (a.approvedAt || b.approvedAt) {
+        return a.approvedAt ? -1 : 1;
+      }
+      return a.repo.localeCompare(b.repo) || a.number - b.number;
     });
   const [approvedPage, setApprovedPage] = useState(1);
   const currentApprovedPage = Math.min(approvedPage, Math.max(1, Math.ceil(approved.length / PAGE_SIZE)));
@@ -131,6 +147,16 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
   useEffect(() => {
     if (prsLoaded && !prsError) setSelectedTab((tab) => tab ?? defaultTab);
   }, [defaultTab, prsLoaded, prsError]);
+  const pickApprovedSort = (sort: ApprovedSort) => {
+    if (sort === approvedSort) return;
+    setApprovedSort(sort);
+    setApprovedPage(1);
+    try {
+      localStorage.setItem(APPROVED_SORT_KEY, sort);
+    } catch {
+      // The selected sort still works if storage is unavailable.
+    }
+  };
   const pickTab = (tab: QueueTab) => {
     setSelectedTab(tab);
     try {
@@ -219,6 +245,19 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
         </nav>
         <div id="queue-approved-panel" role="tabpanel" aria-labelledby="queue-approved-tab" hidden={activeTab !== 'approved'}>
           {prsError && <p className="error">{prsError}</p>}
+          {approved.length > 0 && (
+            <div className="row wrap-row prs-head">
+              <Segmented
+                label="Sort"
+                value={approvedSort}
+                onChange={pickApprovedSort}
+                options={[
+                  ['newest', 'Newest first'],
+                  ['oldest', 'Oldest first'],
+                ]}
+              />
+            </div>
+          )}
           {shownApproved.length ? (
             <div className="table-wrap">
               <table className="table clickable">
