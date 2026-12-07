@@ -13,7 +13,7 @@ import { nowIso, type Db } from '../db.ts';
 import { errorText, httpStatus, rateLimited, splitRepo, type GitHub } from '../github/client.ts';
 import type { OpenPr } from '../github/watch.ts';
 import type { RepoSettings, SettingsStore } from '../settings.ts';
-import type { Job, MergeStatus, MyReview, PrRow } from '../types.ts';
+import { ACTIVE_STATES, type Job, type MergeStatus, type MyReview, type PrRow } from '../types.ts';
 
 export interface PrRecord {
   repo: string;
@@ -321,11 +321,14 @@ export class PrTracker {
 
   // Every reviewed PR with its latest finished review, newest first.
   rows(limit = 500): PrRow[] {
-    const jobs = this.db.all<Job>(
-      `SELECT * FROM jobs j WHERE state = 'done'
+    const jobs = this.db.all<Job & { activeJobId: number | null }>(
+      `SELECT j.*, (SELECT MAX(active.id) FROM jobs active
+         WHERE active.repo = j.repo COLLATE NOCASE AND active.pr_number = j.pr_number
+           AND active.state IN (${ACTIVE_STATES.map(() => '?').join(', ')})) AS activeJobId
+       FROM jobs j WHERE state = 'done'
          AND id = (SELECT MAX(id) FROM jobs k WHERE k.repo = j.repo COLLATE NOCASE AND k.pr_number = j.pr_number AND k.state = 'done')
        ORDER BY finished_at DESC LIMIT ?`,
-      limit,
+      ...ACTIVE_STATES, limit,
     );
     return jobs.map((j) => {
       const r = this.record(j.repo, j.pr_number);
@@ -352,6 +355,7 @@ export class PrTracker {
         mergedBy: r?.merged_by ?? null,
         checkedAt: r?.checked_at ?? null,
         job: { id: j.id, kind: j.kind, finishedAt: j.finished_at, counts: this.db.withCounts(j).counts! },
+        activeJobId: j.activeJobId,
       };
     });
   }

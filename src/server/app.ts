@@ -20,7 +20,7 @@ import type { QuestionWatcher } from '../jobs/questions.ts';
 import type { Worker } from '../jobs/worker.ts';
 import type { Router } from '../llm/router.ts';
 import { PostRefused, type ReviewPipeline } from '../review/pipeline.ts';
-import { REVIEW_TYPES, type HistoryPage, type Job, type JobDetail, type JobState, type LeaderboardKind, type Overview, type StreamMessage } from '../types.ts';
+import { REVIEW_TYPES, type HistoryPage, type Job, type JobDetail, type JobState, type LeaderboardKind, type Overview, type PrRereviewResult, type StreamMessage } from '../types.ts';
 import { leaderboard } from './leaderboard.ts';
 
 interface Deps {
@@ -97,7 +97,7 @@ function parsePrRef(input: string): { repo: string; number: number } | null {
   return short ? { repo: short[1], number: Number(short[2]) } : null;
 }
 
-export async function startServer(deps: Deps, webDist = WEB_DIST) {
+export async function createServer(deps: Deps, webDist = WEB_DIST) {
   const { cfg, db, gh, worker, poller } = deps;
   // The dashboard holds a live-updates connection open; closing must not wait for it.
   const app = Fastify({ logger: false, forceCloseConnections: true });
@@ -182,6 +182,26 @@ export async function startServer(deps: Deps, webDist = WEB_DIST) {
     if (typeof repo !== 'string' || typeof number !== 'number' || typeof hold !== 'boolean') return reply.code(400).send({ error: 'Send repo, number and hold' });
     if (!deps.prs.setHold(repo, number, hold)) return reply.code(404).send({ error: "That PR hasn't been checked on GitHub yet" });
     return { ok: true };
+  });
+
+  app.post<{ Body: { prs?: unknown } }>('/api/prs/rereview', async (req, reply) => {
+    const prs = req.body?.prs;
+    if (!Array.isArray(prs) || prs.length < 1 || prs.length > 50) return reply.code(400).send({ error: 'Send 1 to 50 PRs' });
+    const valid = prs.every((pr: unknown): pr is Pick<PrRereviewResult, 'repo' | 'number'> =>
+      !!pr && typeof pr === 'object' && 'repo' in pr && typeof pr.repo === 'string' && 'number' in pr && typeof pr.number === 'number');
+    if (!valid) return reply.code(400).send({ error: 'Send repo and number for each PR' });
+
+    const results: PrRereviewResult[] = [];
+    for (const { repo, number } of prs) {
+      try {
+        const { status, job, message } = await poller.rereviewOutdated(repo, number);
+        results.push({ repo, number, status, jobId: job?.id ?? null, message });
+      } catch (err) {
+        results.push({ repo, number, status: 'error', jobId: null, message: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    if (results.some((r) => r.status === 'queued')) bus.prsChanged();
+    return { results };
   });
 
   // A step's full text (command output, a tool's result), loaded when you open it.
@@ -365,6 +385,11 @@ export async function startServer(deps: Deps, webDist = WEB_DIST) {
     app.get('/', async (_req, reply) => reply.type('text/plain').send('Dashboard not built yet. Run `npm run build`, then restart.'));
   }
 
+  return app;
+}
+
+export async function startServer(deps: Deps, webDist = WEB_DIST) {
+  const app = await createServer(deps, webDist);
   // Loopback only, as the dashboard controls what gets posted to GitHub as you. In Docker it
   // listens on all of the container's interfaces and the port is published on the host's
   // loopback only.

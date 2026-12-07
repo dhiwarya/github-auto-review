@@ -4,7 +4,7 @@ import { rateLimited, type GitHub } from '../github/client.ts';
 import { getPr, type PrInfo } from '../github/prs.ts';
 import { RepoWatcher, type OpenPr } from '../github/watch.ts';
 import { bus } from '../bus.ts';
-import { ACTIVE_STATES, type Job, type ReviewType } from '../types.ts';
+import { ACTIVE_STATES, type Job, type PrRereviewStatus, type ReviewType } from '../types.ts';
 import type { Worker } from './worker.ts';
 import type { OutcomeSync } from './sync.ts';
 import type { PrTracker } from './prs.ts';
@@ -235,7 +235,7 @@ export class Poller {
   async recheckFromDashboard(id: number): Promise<Job> {
     const done = this.db.job(id);
     if (!done || done.state !== 'done') throw new Error('Only finished reviews can be re-checked');
-    if (!this.cfg.isRepoAllowed(done.repo)) throw new Error('This repo is no longer in your repos list, or is switched off, or is switched off');
+    if (!this.cfg.isRepoAllowed(done.repo)) throw new Error('This repo is no longer in your repos list, or is switched off');
     if (this.db.jobsForPr(done.repo, done.pr_number).some((j) => ACTIVE_STATES.includes(j.state))) {
       throw new Error('This PR already has a review queued or running');
     }
@@ -249,7 +249,7 @@ export class Poller {
   async fullReviewFromDashboard(id: number): Promise<Job> {
     const previous = this.db.job(id);
     if (!previous || ACTIVE_STATES.includes(previous.state)) throw new Error('Finish or cancel the current job before requesting a full review');
-    if (!this.cfg.isRepoAllowed(previous.repo)) throw new Error('This repo is no longer in your repos list, or is switched off, or is switched off');
+    if (!this.cfg.isRepoAllowed(previous.repo)) throw new Error('This repo is no longer in your repos list, or is switched off');
     if (this.db.jobsForPr(previous.repo, previous.pr_number).some((j) => ACTIVE_STATES.includes(j.state))) throw new Error('This PR already has a review queued or running');
     const pr = await getPr(this.gh, previous.repo, previous.pr_number);
     if (pr.state !== 'open') throw new Error('This PR is no longer open');
@@ -261,6 +261,29 @@ export class Poller {
     });
     this.db.event(job.id, 'Full PR review requested from the dashboard; using the current review profile and budgets');
     return job;
+  }
+
+  async rereviewOutdated(repo: string, number: number): Promise<{ status: PrRereviewStatus; job: Job | null; message: string }> {
+    if (!this.cfg.isRepoAllowed(repo)) throw new Error('This repo is no longer in your repos list, or is switched off');
+    const pr = await getPr(this.gh, repo, number);
+    if (pr.state !== 'open') throw new Error('This PR is no longer open');
+
+    const jobs = this.db.jobsForPr(pr.repo, number);
+    const active = jobs.find((j) => ACTIVE_STATES.includes(j.state));
+    if (active) return { status: 'already_queued', job: active, message: 'Already queued' };
+
+    const approval = this.prs?.record(pr.repo, number);
+    if (approval?.my_review !== 'APPROVED' || !approval.my_review_sha || approval.my_review_sha === pr.headSha) {
+      return { status: 'not_outdated', job: null, message: 'Your approval is on the latest commit' };
+    }
+
+    const reviewed = jobs.find((j) => j.head_sha === pr.headSha && j.state === 'done');
+    if (reviewed) return { status: 'already_reviewed', job: reviewed, message: `Latest commit already reviewed in job #${reviewed.id}` };
+
+    const job = this.enqueue(pr, 'manual');
+    if (job.state !== 'queued') throw new Error(`A ${job.state} review already exists for the latest commit. See job #${job.id}.`);
+    this.db.event(job.id, `Re-review requested from the dashboard: your approval was on ${approval.my_review_sha.slice(0, 7)}`);
+    return { status: 'queued', job, message: 'Queued' };
   }
 
   // Creates the job for this PR's current head commit, if there isn't one yet. `reviews`

@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { REVIEW_TYPES, type Job, type Overview, type RepoSummary, type ReviewType } from '../../../src/types.ts';
-import { postJson, useHistory, useJobs, useTick } from '../api.ts';
+import { REVIEW_TYPES, type Job, type Overview, type PrRereviewResult, type PrRow, type RepoSummary, type ReviewType } from '../../../src/types.ts';
+import { postJson, useHistory, useJobs, useLiveReload, useStream, useTick } from '../api.ts';
 import { entryFor } from '../repos.ts';
 import { clockTime, Pager, Progress, scrollToSection, SeverityCounts, StateBadge, timeAgo } from '../ui.tsx';
 import { AutoMerge, usePrs } from './Prs.tsx';
@@ -115,6 +115,52 @@ function ReviewNow({ repos }: { repos: RepoSummary[] }) {
   );
 }
 
+// The API takes up to 50 PRs a request, so a bigger batch goes in several.
+async function rereview(prs: PrRow[]) {
+  const results: PrRereviewResult[] = [];
+  for (let i = 0; i < prs.length; i += 50) {
+    const chunk = prs.slice(i, i + 50).map(({ repo, number }) => ({ repo, number }));
+    results.push(...(await postJson<{ results: PrRereviewResult[] }>('/api/prs/rereview', { prs: chunk })).results);
+  }
+  return { results };
+}
+
+function Rereview({ p, onChange }: { p: PrRow; onChange: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<Pick<PrRereviewResult, 'status' | 'jobId' | 'message'> | null>(null);
+  const submit = async () => {
+    setBusy(true);
+    setResult(null);
+    try {
+      const { results } = await rereview([p]);
+      setResult(results[0]);
+    } catch (err) {
+      setResult({ status: 'error', jobId: null, message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      await onChange();
+      setBusy(false);
+    }
+  };
+  return (
+    <div onClick={(e) => e.stopPropagation()}>
+      {p.activeJobId !== null ? (
+        <a className="small" href={`#/jobs/${p.activeJobId}`}>
+          {result?.jobId === p.activeJobId ? result.message : 'Reviewing…'}
+        </a>
+      ) : (
+        <button type="button" className="btn btn-ghost btn-small nowrap" disabled={busy} onClick={submit}>
+          {busy ? 'Queuing…' : 'Re-review'}
+        </button>
+      )}
+      <div role="status" className={`small ${result?.status === 'error' ? 'error' : 'muted'}`}>
+        {result && (result.jobId === null || result.jobId !== p.activeJobId) && (
+          result.jobId === null ? result.message : <a href={`#/jobs/${result.jobId}`}>{result.message}</a>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function QueuePage({ overview }: { overview: Overview | null }) {
   useTick();
   const { jobs, loaded } = useJobs();
@@ -141,6 +187,38 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
   const [approvedPage, setApprovedPage] = useState(1);
   const currentApprovedPage = Math.min(approvedPage, Math.max(1, Math.ceil(approved.length / PAGE_SIZE)));
   const shownApproved = approved.slice((currentApprovedPage - 1) * PAGE_SIZE, currentApprovedPage * PAGE_SIZE);
+  const outdated = approved.filter((p) => p.reviewOutdated && p.activeJobId === null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchSummary, setBatchSummary] = useState('');
+  const reloadActiveReviews = useLiveReload(reload, { minGapMs: 5000 });
+  useStream((m) => {
+    if (m.type !== 'job' || m.job.state === 'done') return;
+    const { job } = m;
+    const repo = job.repo.toLowerCase();
+    const p = approved.find((p) => p.reviewOutdated && p.number === job.pr_number && p.repo.toLowerCase() === repo);
+    if (p && (ACTIVE.has(job.state) ? job.id > (p.activeJobId ?? 0) : job.id === p.activeJobId)) reloadActiveReviews();
+  });
+  const rereviewAll = async () => {
+    if (!window.confirm(`Re-review ${outdated.length} PRs whose approval is on an older commit? Each runs a follow-up check of the new commits.`)) return;
+    setBatchBusy(true);
+    setBatchSummary('');
+    try {
+      const { results } = await rereview(outdated);
+      const counts = { queued: 0, already_queued: 0, already_reviewed: 0, not_outdated: 0, error: 0 };
+      for (const result of results) counts[result.status]++;
+      const summary = [`Queued ${counts.queued}`];
+      if (counts.already_queued) summary.push(`already queued ${counts.already_queued}`);
+      if (counts.already_reviewed) summary.push(`already reviewed ${counts.already_reviewed}`);
+      if (counts.not_outdated) summary.push(`approval up to date ${counts.not_outdated}`);
+      if (counts.error) summary.push(`failed ${counts.error}: ${results.find((r) => r.status === 'error')?.message}`);
+      setBatchSummary(summary.join(', '));
+    } catch (err) {
+      setBatchSummary(err instanceof Error ? err.message : String(err));
+    } finally {
+      await reload();
+      setBatchBusy(false);
+    }
+  };
   const [selectedTab, setSelectedTab] = useState(savedTab);
   const defaultTab = prsLoaded && approved.length === 0 ? 'history' : 'approved';
   const activeTab = selectedTab ?? defaultTab;
@@ -245,8 +323,8 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
         </nav>
         <div id="queue-approved-panel" role="tabpanel" aria-labelledby="queue-approved-tab" hidden={activeTab !== 'approved'}>
           {prsError && <p className="error">{prsError}</p>}
-          {approved.length > 0 && (
-            <div className="row wrap-row prs-head">
+          <div className="row wrap-row prs-head">
+            {approved.length > 0 && (
               <Segmented
                 label="Sort"
                 value={approvedSort}
@@ -256,8 +334,12 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
                   ['oldest', 'Oldest first'],
                 ]}
               />
-            </div>
-          )}
+            )}
+            <button type="button" className="btn btn-ghost btn-small push" disabled={!outdated.length || batchBusy} aria-busy={batchBusy} onClick={rereviewAll}>
+              Re-review outdated ({outdated.length})
+            </button>
+          </div>
+          <div role="status" className="small muted rereview-summary">{batchSummary}</div>
           {shownApproved.length ? (
             <div className="table-wrap">
               <table className="table clickable">
@@ -268,6 +350,7 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
                     <th>Approved</th>
                     <th>Why not merged</th>
                     <th>Findings</th>
+                    <th className="rereview-cell">Re-review</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -297,6 +380,9 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
                       </td>
                       <td>
                         <SeverityCounts counts={p.job.counts} />
+                      </td>
+                      <td className="rereview-cell">
+                        {p.reviewOutdated && <Rereview p={p} onChange={reload} />}
                       </td>
                     </tr>
                   ))}

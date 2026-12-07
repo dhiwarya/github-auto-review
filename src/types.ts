@@ -432,6 +432,17 @@ export interface PrRow {
   checkedAt: string | null;
   // The PR's latest finished review.
   job: { id: number; kind: JobKind; finishedAt: string | null; counts: Record<Severity, number> };
+  activeJobId: number | null;
+}
+
+export type PrRereviewStatus = 'queued' | 'already_queued' | 'already_reviewed' | 'not_outdated';
+
+export interface PrRereviewResult {
+  repo: string;
+  number: number;
+  status: PrRereviewStatus | 'error';
+  jobId: number | null;
+  message: string;
 }
 
 export type QuestionState = 'detected';

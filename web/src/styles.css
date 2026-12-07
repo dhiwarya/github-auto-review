@@ -554,6 +554,10 @@ textarea {
 .prs-head h2 {
   margin: 0;
 }
+.rereview-summary:not(:empty) {
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
 
 /* Severity: blocker inverted, major outlined, minor faint outline, nit plain */
 
@@ -641,6 +645,10 @@ textarea {
 }
 .table .sev-row {
   min-width: 160px;
+}
+.table .rereview-cell {
+  width: 1%;
+  overflow-wrap: anywhere;
 }
 .table .truncate {
   max-width: 300px;

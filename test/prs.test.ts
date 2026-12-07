@@ -7,6 +7,7 @@ import { bus } from '../src/bus.ts';
 import { Db } from '../src/db.ts';
 import type { GitHub } from '../src/github/client.ts';
 import type { OpenPr } from '../src/github/watch.ts';
+import { Poller } from '../src/jobs/poller.ts';
 import { branchExcluded, fetchPr, mergePlan, PrTracker, type PrRecord } from '../src/jobs/prs.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { RepoSchema } from '../src/settings-schema.ts';
@@ -105,7 +106,8 @@ function fakeGitHub(pr: Record<string, unknown> = {}, reviews: Review[] = [], me
   const calls = { get: 0, reviews: 0, merged: [] as unknown[], deleted: [] as string[] };
   const data = () => ({
     title: 'Fix', html_url: 'https://github.com/acme/api/pull/1', user: { login: 'author' }, draft: false, state: 'open', merged: false,
-    head: { sha: HEAD, ref: 'fix', repo: { full_name: 'acme/api' } }, base: { ref: 'main', repo: { full_name: 'acme/api' } },
+    head: { sha: HEAD, ref: 'fix', repo: { full_name: 'acme/api' } }, base: { sha: 'b'.repeat(40), ref: 'main', repo: { full_name: 'acme/api' } },
+    additions: 1, deletions: 0, changed_files: 1,
     mergeable_state: 'clean', updated_at: 't1', merged_at: null, merged_by: null, ...pr,
   });
   const gh = {
@@ -315,5 +317,86 @@ describe('keeping reviewed PRs up to date, and merging them', () => {
     assert.equal(row.state, 'unknown');
     assert.equal(row.review, 'approved');
     assert.equal(row.job.id, jobId);
+  });
+
+  it('shows the newest active job alongside the finished review', () => {
+    const tracker = new PrTracker(fakeGitHub().gh, cfg, db);
+    assert.equal(tracker.rows()[0].activeJobId, null);
+    db.insertJob({ ...db.job(jobId)!, head_sha: OLD, state: 'waiting' });
+    const queued = db.insertJob({ ...db.job(jobId)!, head_sha: 'd'.repeat(40), state: 'queued' });
+    const [row] = tracker.rows();
+    assert.equal(row.job.id, jobId);
+    assert.equal(row.activeJobId, queued.id);
+  });
+
+  describe('re-reviewing an outdated approval from the dashboard', () => {
+    let poller: Poller;
+    let details: { state: string };
+
+    beforeEach(async () => {
+      details = { state: 'open' };
+      const { gh } = fakeGitHub(details, [review('me', 'APPROVED', OLD)]);
+      const tracker = new PrTracker(gh, cfg, db);
+      setRepo(cfg, 'acme/api', { merge: { enabled: false } });
+      db.updateJob(jobId, { head_sha: OLD });
+      await tracker.refresh(open());
+      poller = new Poller(gh, cfg, db, {} as never, {} as never, undefined, tracker);
+    });
+
+    it('queues a normal follow-up for the fresh head and records the original approval commit', async () => {
+      db.run('UPDATE pull_requests SET head_sha = ?', OLD);
+      const { status, job } = await poller.rereviewOutdated('acme/api', 1);
+      assert.equal(status, 'queued');
+      assert.equal(job?.kind, 'review');
+      assert.equal(job?.state, 'queued');
+      assert.equal(job?.source, 'manual');
+      assert.equal(job?.head_sha, HEAD);
+      assert.equal(job?.since_sha, OLD);
+      assert.ok(db.events(job!.id).some((event) => event.message === `Re-review requested from the dashboard: your approval was on ${OLD.slice(0, 7)}`));
+    });
+
+    it('returns the active job even when it is for an older commit', async () => {
+      const active = db.insertJob({ ...db.job(jobId)!, kind: 'recheck', state: 'waiting' });
+      const result = await poller.rereviewOutdated('acme/api', 1);
+      assert.equal(result.status, 'already_queued');
+      assert.equal(result.job?.id, active.id);
+      assert.equal(db.jobsForPr('acme/api', 1).length, 2);
+    });
+
+    it('points to a finished review already on the latest commit', async () => {
+      const reviewed = db.insertJob({ ...db.job(jobId)!, head_sha: HEAD, state: 'done' });
+      const result = await poller.rereviewOutdated('acme/api', 1);
+      assert.equal(result.status, 'already_reviewed');
+      assert.equal(result.job?.id, reviewed.id);
+      assert.ok(result.message.includes(`#${reviewed.id}`));
+    });
+
+    it('returns not_outdated when the approval is on the latest commit', async () => {
+      db.run('UPDATE pull_requests SET my_review_sha = ?', HEAD);
+      assert.deepEqual(await poller.rereviewOutdated('acme/api', 1), {
+        status: 'not_outdated', job: null, message: 'Your approval is on the latest commit',
+      });
+    });
+
+    it('returns not_outdated when there is no standing approval', async () => {
+      db.run("UPDATE pull_requests SET my_review = 'CHANGES_REQUESTED'");
+      assert.equal((await poller.rereviewOutdated('acme/api', 1)).status, 'not_outdated');
+    });
+
+    it('refuses a closed PR', async () => {
+      details.state = 'closed';
+      await assert.rejects(poller.rereviewOutdated('acme/api', 1), /This PR is no longer open/);
+    });
+
+    it('refuses a disallowed repo', async () => {
+      setRepo(cfg, 'acme/api', { enabled: false });
+      await assert.rejects(poller.rereviewOutdated('acme/api', 1), /This repo is no longer in your repos list, or is switched off/);
+    });
+
+    it('reports a failed review already on the latest commit', async () => {
+      const failed = db.insertJob({ ...db.job(jobId)!, head_sha: HEAD, state: 'failed' });
+      await assert.rejects(poller.rereviewOutdated('acme/api', 1), new RegExp(`failed review.*job #${failed.id}`));
+      assert.equal(db.job(failed.id)?.state, 'failed');
+    });
   });
 });
