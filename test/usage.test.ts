@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { claudeSteps, codexStep, parseClaudeStream, parseCodexEvents, shellCommand } from '../src/llm/agents.ts';
+import { claudeSteps, codexStep, parseClaudeStream, parseCodexEvents, shellCommand, tooLarge } from '../src/llm/agents.ts';
 
 // Shapes captured from the real CLIs (claude --output-format stream-json, codex exec --json).
 describe('usage parsing', () => {
@@ -74,5 +74,22 @@ describe('usage parsing', () => {
   it('copes with no usage at all', () => {
     assert.equal(parseCodexEvents('').usage.inputTokens, null);
     assert.equal(parseClaudeStream('').result, null);
+  });
+});
+
+describe('a PR too large for the model', () => {
+  it('says so plainly, with the sizes, instead of the raw CLI error', () => {
+    // Captured from codex exec on a PR with about 1,400 changed files.
+    const tail = 'Error: turn/start: turn/start failed: Input exceeds the maximum length of 1048576 characters. (code -32602), data: {"input_error_code":"input_too_large","max_chars":1048576,"actual_chars":1295934}\n\n{"type":"thread.started","thread_id":"t"}';
+    assert.equal(
+      tooLarge('codex', tail)?.message,
+      "PR too large to review: the review input is 1,295,934 characters, over Codex's limit of 1,048,576. Retrying won't help; split the PR or review it by hand.",
+    );
+    assert.match(tooLarge('claude', 'API Error: 400 Prompt is too long')?.message ?? '', /^PR too large to review: .*Claude's context limit/);
+  });
+
+  it('leaves other failures alone', () => {
+    assert.equal(tooLarge('codex', 'Error: stream disconnected before completion'), null);
+    assert.equal(tooLarge('claude', '{"input_error_code":"input_too_large","max_chars":1,"actual_chars":2}'), null, 'only the provider that reports it');
   });
 });

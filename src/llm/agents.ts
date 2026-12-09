@@ -47,7 +47,25 @@ function failure(provider: Provider, res: CliResult, detail: string): Error {
   if (res.timedOut) return new Error(`${provider} timed out after ${Math.round(res.durationMs / 1000)}s`);
   // Only the tail: earlier output can echo the prompt, and PR code may mention "rate limit".
   const tail = detail.slice(-1500);
-  return classifyFailure(tail) ?? new Error(`${provider} failed (exit ${res.code}): ${tail.slice(-400)}`);
+  return tooLarge(provider, tail) ?? classifyFailure(tail) ?? new Error(`${provider} failed (exit ${res.code}): ${tail.slice(-400)}`);
+}
+
+const NAME: Record<Provider, string> = { claude: 'Claude', codex: 'Codex' };
+const CODEX_TOO_LARGE = /"input_error_code"\s*:\s*"input_too_large"[^}]*?"max_chars"\s*:\s*(\d+)[^}]*?"actual_chars"\s*:\s*(\d+)/;
+const CLAUDE_TOO_LONG = /\bprompt is too long\b/i;
+
+// The PR's review input is over what the model accepts. Say so plainly: the raw error reads
+// like a crash, and retrying the same PR fails the same way.
+export function tooLarge(provider: Provider, tail: string): Error | null {
+  const codex = provider === 'codex' ? CODEX_TOO_LARGE.exec(tail) : null;
+  if (codex) {
+    const [max, actual] = [Number(codex[1]), Number(codex[2])].map((n) => n.toLocaleString('en-US'));
+    return new Error(`PR too large to review: the review input is ${actual} characters, over ${NAME[provider]}'s limit of ${max}. Retrying won't help; split the PR or review it by hand.`);
+  }
+  if (provider === 'claude' && CLAUDE_TOO_LONG.test(tail)) {
+    return new Error(`PR too large to review: the review input is over ${NAME[provider]}'s context limit. Retrying won't help; split the PR or review it by hand.`);
+  }
+  return null;
 }
 
 export interface RunUsage {
