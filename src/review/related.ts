@@ -9,8 +9,9 @@ import type { Confidence, RelatedPr } from '../types.ts';
 // finding, so it can't lower confidence, block an approval or request changes.
 
 const MAX_COMPARED = 40; // the most recently active PRs are compared
-const MAX_SHOWN = 8; // the ones sharing the most files go to the model
-const PATCH_CHARS = 2500; // of each candidate's changes to the shared files
+const MAX_SHOWN = 6; // the ones sharing the most files go to the model
+const PATCH_CHARS = 1200; // of each candidate's changes to the shared files
+const FILES_LISTED = 15; // shared file names shown per candidate; the rest are counted
 
 export interface RelatedCandidate {
   pr: OpenPrSummary;
@@ -66,7 +67,8 @@ export function relatedSection(candidates: RelatedCandidate[], now = Date.now())
         c.pr.draft ? 'draft' : '',
         c.staleDays !== null ? 'UNMAINTAINED' : '',
       ].filter(Boolean);
-      return `### #${c.pr.number}: ${c.pr.title} (${flags.join(', ')})\nShared files: ${c.files.join(', ')}\n${c.patch}`;
+      const files = c.files.length > FILES_LISTED ? `${c.files.slice(0, FILES_LISTED).join(', ')} and ${c.files.length - FILES_LISTED} more` : c.files.join(', ');
+      return `### #${c.pr.number}: ${c.pr.title} (${flags.join(', ')})\nShared files (${c.files.length}): ${files}\n${c.patch}`;
     })
     .join('\n\n');
 }

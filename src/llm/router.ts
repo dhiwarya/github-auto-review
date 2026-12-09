@@ -2,7 +2,7 @@ import type { RepoSettings, SettingsStore } from '../settings.ts';
 import type { Db } from '../db.ts';
 import type { ModelStatus, Provider, ProviderStatus } from '../types.ts';
 import { randomUUID } from 'node:crypto';
-import { runClaude, runCodex, type AgentTask, type StepEvent } from './agents.ts';
+import { inputTooLarge, runClaude, runCodex, type AgentTask, type StepEvent } from './agents.ts';
 import { ContentRefused, ProviderUnavailable } from './run.ts';
 import { bus } from '../bus.ts';
 
@@ -114,6 +114,9 @@ export class Router {
         // Everything this run does is recorded under its key, live, for the job's page.
         const runKey = randomUUID();
         const promptChars = task.instructions.length + task.prompt.length;
+        // Over what this provider accepts: starting it would only fail.
+        const oversize = inputTooLarge(provider, promptChars);
+        if (oversize) throw oversize;
         let reportedError = false;
         const step = (s: StepEvent) => {
           reportedError ||= s.kind === 'error';

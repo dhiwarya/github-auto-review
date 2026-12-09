@@ -49,6 +49,10 @@ export const RepoSchema = z.object({
   profile: z.enum(['standard', 'strict']).default('standard'),
   // The reviews every PR gets.
   reviews: z.object(reviewTypes).refine(atLeastOne, 'Turn on at least one review').prefault({}),
+  // The repo holds documentation only, no code. Each PR gets one review that checks the docs
+  // themselves, the linked issues and other open PRs, instead of separate code and security
+  // reviews of text. Not having those two doesn't lower the confidence here.
+  docsOnly: z.boolean().default(false),
   // Approve the PR for you when a published review finds no open blockers and is
   // confident enough. Drafts are never approved: you decide when you submit them.
   approval: z
@@ -194,6 +198,12 @@ const appShape = {
       pauseBetween: z.object({ start: clock, end: clock }).nullable().default(null),
       // How long to rest a model after it reports a usage limit.
       quotaBackoffMin: int(1, 1440).default(30),
+      // A review asked for by GitHub starts only after the PR has had no new commits for this
+      // long, so a quick series of pushes gets one review. 0 starts at once.
+      settleMin: int(0, 60).default(3),
+      // Most reviews GitHub may start for one PR in 24 hours; after that the PR waits until you
+      // start one from the dashboard. Stops review loops. 0: no limit.
+      maxReviewsPerPrPerDay: int(0, 100).default(10),
     })
     .prefault({}),
   limits: z

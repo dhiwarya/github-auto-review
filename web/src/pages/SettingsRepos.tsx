@@ -132,8 +132,8 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
 
   const copyFrom = (from: RepoConfig) =>
     set((r) => {
-      const { dryRun, mode, profile, reviews, followUp, approval, merge, mergeAll, answers, labels, skipAuthors, excludeGlobs, stalePrDays } = structuredClone(from);
-      Object.assign(r, { dryRun, mode, profile, reviews, followUp, approval, merge, mergeAll, answers, labels, skipAuthors, excludeGlobs, stalePrDays });
+      const { dryRun, mode, profile, reviews, docsOnly, followUp, approval, merge, mergeAll, answers, labels, skipAuthors, excludeGlobs, stalePrDays } = structuredClone(from);
+      Object.assign(r, { dryRun, mode, profile, reviews, docsOnly, followUp, approval, merge, mergeAll, answers, labels, skipAuthors, excludeGlobs, stalePrDays });
     });
 
   return (
@@ -368,6 +368,13 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
             ]}
           />
         </Field>
+        <Toggle
+          checked={repo.docsOnly}
+          onChange={(v) => set((r) => void (r.docsOnly = v))}
+          label={<strong>Docs only, no code</strong>}
+          hint="For a repo of documents. Each PR gets one review that checks the documents themselves (errors, contradictions, broken references, insecure designs), the linked issues and other open PRs, instead of separate code and security reviews of text. Missing those two doesn't lower the confidence here."
+        />
+        {!repo.docsOnly && (
         <div className="rows" role="group" aria-label="Reviews to run">
           <Toggle
             checked={repo.reviews.code}
@@ -388,11 +395,14 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
             hint="Whether the change agrees with its linked issue, its own description, the docs, and other open PRs touching the same code."
           />
         </div>
+        )}
         {err('reviews') && <div className="small error">{err('reviews')}</div>}
         <div className="small muted">
           {strict
             ? 'In the Strict profile, code, security and the linked issue are always reviewed, whatever is ticked here. Consistency adds the docs and other open PRs.'
-            : 'A PR is approved for you only when the code and security reviews both ran. Without the consistency review, confidence is medium at most.'}
+            : repo.docsOnly
+              ? 'Each PR here gets the one docs review; follow-ups after new commits still check the fixes in one run.'
+              : 'A PR is approved for you only when the code and security reviews both ran. Without the consistency review, confidence is medium at most.'}
         </div>
         {!strict && (
           <Field

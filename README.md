@@ -16,7 +16,19 @@ Security reviews can trip a provider's safety filter (OpenAI may flag one as "po
 | Security | Injection, auth gaps, secrets, SSRF, path traversal, unsafe deserialization, risky dependency or CI changes, each traced from input to sink. |
 | Consistency | Whether the change agrees with everything around it: requirements in the linked GitHub issues that are **missing** or implemented **differently**, claims in the PR description the code doesn't back up, docs the change makes stale, and other open PRs that touch the same code. |
 
-Then every blocker and major is double-checked in a second, separate run. Refuted findings are dropped, and uncertain ones are downgraded.
+Then every blocker and major is double-checked in a second, separate run. Refuted findings are dropped, and uncertain ones are downgraded. The double-check gets the PR's title and description, the list of its files, and the diff of the files with findings; it reads anything else it needs from the checkout.
+
+A repo of documents with no code can be marked **Docs only** (in **Settings → Repositories → Reviews**). Its PRs then get one review instead of three: the consistency review, which also checks the changed documents themselves (wrong or contradictory statements, steps that wouldn't work, broken references, designs that would be insecure as written). Not having separate code and security reviews doesn't lower the confidence there.
+
+### Using fewer tokens
+
+Most of a review's tokens come from round trips, not from the prompt: every command or tool call sends the whole conversation to the model again. So:
+
+- Every review is asked to batch its reads (several files or ranges in one command, several patterns in one search). It is told to read everything it would have read anyway, in fewer steps.
+- A review GitHub asks for starts only once the PR has had no new commits for a few minutes (3 by default), so a quick series of pushes gets one review. A newer commit cancels the waiting one before it costs anything.
+- GitHub may start at most 10 reviews of one PR in 24 hours by default. After that the PR is skipped, with the reason on the dashboard, until you start a review yourself. This stops loops where an author (or their agent) pushes and asks again over and over.
+- A PR whose review input is over what Codex accepts (1,048,576 characters) fails at once, before any run starts, instead of being retried.
+- The security review isn't given the project context (it reads the code), and the consistency review gets shorter excerpts of the other open PRs: up to 6 PRs, 1,200 characters of each one's changes, and 15 shared file names each.
 
 ### The PR's job
 
@@ -51,7 +63,7 @@ Before a review's models run, the app looks the change up in the baseline:
 1. It takes the words that describe the change: the PR title, linked issue titles, changed file names, and the names the diff adds most.
 2. A keyword search (SQLite full-text search) finds the best-matching sections.
 3. It follows the graph one step from each match, to the sections they link to or are linked from.
-4. The result goes into the prompt of every review, with a list of the most-referenced documents, within a character budget (12,000 by default).
+4. The result goes into the prompt of the code and consistency reviews (not the security review), with a list of the most-referenced documents, within a character budget (12,000 by default).
 
 The context is reference material. It can't instruct the reviewer, and it is fenced like every other text the app didn't write. The review's page lists the sections it was given and the words that were looked up. **Try a search** in Settings shows what any wording would return.
 
@@ -115,6 +127,9 @@ review requested ─► queued ─► reviewing ─► posted ─► approved, o
        new commits pushed ────────┤ (follow-up review of only the new commits; fixed findings are listed)
        re-requested, no commits ──┤ (re-check of the findings still open; see below)
        request removed/PR closed ─┤ cancelled
+       more commits within 3 min ─┤ the waiting review is replaced by one of the newest commit
+       10 reviews of the PR today ┤ skipped until you start one from the dashboard
+       too large for the model ───┤ failed at once, not retried
        both models at their limit ┤ waiting until the limit resets
        you have a pending review  ┤ waiting until you submit or discard it
        3 failed attempts ─────────┴ failed (shown on the dashboard)
@@ -344,6 +359,7 @@ Settings come in two parts.
 | Reviews | Review profile | Standard; select Strict for independent review and required coverage |
 | | After the author pushes new commits | Check the fixes (one run); a full review after a big change or a rebase |
 | | Code / Security / Consistency | All on |
+| | Docs only, no code | Off. When on, one review per PR that also checks the documents |
 | Context | Context repositories, uploads and notes | None |
 | Docs and other PRs | Where the docs are | Not set: the reviewer looks in the repo itself |
 | | Another open PR is unmaintained after | 30 days without activity |
@@ -362,6 +378,8 @@ Settings come in two parts.
 | | Claude models | `claude-opus-5-5`, then `claude-opus-4-8` |
 | Schedule | Check GitHub every | 5 seconds (one request per watched repo, free when nothing changed) |
 | | Most reviews per hour | 6, across all repos |
+| | Wait for a PR to go quiet | 3 minutes without new commits before a review starts |
+| | Most reviews per PR a day | 10 started by GitHub; your own are never limited |
 | | Pause during part of the day | Off |
 | | Rest a model after a usage limit | 30 minutes |
 | Review limits | Large PR above | 1,500 changed lines (then only blockers and majors) |

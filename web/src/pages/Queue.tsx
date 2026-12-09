@@ -50,7 +50,7 @@ function ActiveCard({ job }: { job: Job }) {
       {job.state === 'running' && <Progress value={job.progress} />}
       <div className="small muted">
         {job.step ?? 'Waiting to start'}
-        {job.next_attempt_at && job.state !== 'running' && ` · next try ${clockTime(job.next_attempt_at)}`}
+        {job.next_attempt_at && job.state !== 'running' && ` · ${job.attempts ? 'next try' : 'starts'} ${clockTime(job.next_attempt_at)}`}
         {job.kind === 'recheck' ? ' · re-check, no new commits' : job.since_sha && ' · follow-up review'}
       </div>
     </a>

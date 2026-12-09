@@ -116,6 +116,20 @@ export function AppSettingsTab({ draft, edit, errorFor, overview }: { draft: Set
           <Field label="Reviews at the same time" error={errorFor('schedule.concurrency')}>
             <NumberInput value={draft.schedule.concurrency} min={1} max={4} onChange={(v) => edit((d) => void (d.schedule.concurrency = v))} />
           </Field>
+          <Field
+            label="Wait for a PR to go quiet"
+            hint="A review GitHub asks for starts once the PR has had no new commits for this long, so a quick series of pushes gets one review. 0 starts at once."
+            error={errorFor('schedule.settleMin')}
+          >
+            <NumberInput value={draft.schedule.settleMin} min={0} max={60} suffix="minutes" onChange={(v) => edit((d) => void (d.schedule.settleMin = v))} />
+          </Field>
+          <Field
+            label="Most reviews per PR a day"
+            hint="Reviews GitHub may start for one PR in 24 hours. After that the PR waits until you start a review from the dashboard. Stops review loops. 0: no limit."
+            error={errorFor('schedule.maxReviewsPerPrPerDay')}
+          >
+            <NumberInput value={draft.schedule.maxReviewsPerPrPerDay} min={0} max={100} onChange={(v) => edit((d) => void (d.schedule.maxReviewsPerPrPerDay = v))} />
+          </Field>
           <Field label="Rest a model after a usage limit for" error={errorFor('schedule.quotaBackoffMin')}>
             <NumberInput value={draft.schedule.quotaBackoffMin} min={1} max={1440} suffix="minutes" onChange={(v) => edit((d) => void (d.schedule.quotaBackoffMin = v))} />
           </Field>

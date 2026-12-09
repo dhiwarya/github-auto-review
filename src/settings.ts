@@ -41,6 +41,7 @@ export class RepoSettings {
   get mode() { return this.data.mode; }
   get profile() { return this.data.profile; }
   get approval() { return this.data.approval; }
+  get docsOnly() { return this.data.docsOnly; }
   get merge() { return this.data.merge; }
   get mergeAll() { return this.data.mergeAll; }
   get answers() { return this.data.answers; }
@@ -57,6 +58,8 @@ export class RepoSettings {
 
   // The reviews a PR in this repo gets, in a fixed order.
   get reviews(): ReviewType[] {
+    // A docs-only repo gets the one review that reads documents.
+    if (this.data.docsOnly) return ['consistency'];
     return REVIEW_TYPES.filter((r) => this.data.reviews[r]);
   }
 

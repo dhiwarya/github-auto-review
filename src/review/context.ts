@@ -33,6 +33,7 @@ export interface ReviewContext {
   previous: Finding[];
   prompt: string;
   contextPrompt?: string; // context without a clipped diff, used by strict review batches
+  withoutProjectContext?: string; // the prompt before the project context was added, for the security review
   sources?: ContextSource[];
   contextGaps?: string[];
   sourceSnapshot?: ContextSnapshot;
@@ -312,6 +313,36 @@ export async function buildContext(
 
 // Where a repo's docs are, as the consistency review is told. `external` lists the docs and
 // context repositories checked out inside the working directory.
+// The double-check needs the PR's intent and the changes the findings are about, not the
+// whole review prompt: it gets the diff of the files with findings and reads anything else
+// from the checkout.
+const VERIFY_FILE_CHARS = 60_000;
+const VERIFY_DIFF_CHARS = 200_000;
+const VERIFY_LISTED_FILES = 300;
+export function verifyPrompt(ctx: Pick<ReviewContext, 'pr' | 'prFiles' | 'reviewFiles'>, files: string[], findings: string): string {
+  const wanted = new Set(files.filter(Boolean));
+  let diff = '';
+  const unshown: string[] = [];
+  for (const f of ctx.reviewFiles.filter((r) => wanted.has(r.filename))) {
+    let chunk = `diff --git a/${f.previousFilename ?? f.filename} b/${f.filename}\n${f.patch ?? '(binary or too large for an inline diff: read the file instead)'}\n`;
+    if (chunk.length > VERIFY_FILE_CHARS) chunk = `${chunk.slice(0, VERIFY_FILE_CHARS)}\n…[cut: read the rest of ${f.filename} in the checkout]\n`;
+    if (diff.length + chunk.length > VERIFY_DIFF_CHARS) unshown.push(f.filename);
+    else diff += chunk;
+  }
+  const names = ctx.prFiles.map((f) => f.filename);
+  const listed = names.length > VERIFY_LISTED_FILES ? `${names.slice(0, VERIFY_LISTED_FILES).join('\n')}\n…and ${names.length - VERIFY_LISTED_FILES} more` : names.join('\n');
+  return [
+    fence('pr-title-and-description', `Title: ${ctx.pr.title}\n\n${clip(ctx.pr.body || '(no description)', 4000)}`),
+    `## Files this PR changes (${names.length})\n${listed}`,
+    fence('diff (only the files with findings to check)', diff || '(none of the findings is in a file this review changed)'),
+    [
+      'Only the changes to the files with findings are shown. The rest of the PR, and the whole repository, are in the checkout: read whatever you need to decide.',
+      unshown.length ? `These files with findings didn't fit above; read them in the checkout: ${unshown.join(', ')}.` : '',
+    ].filter(Boolean).join(' '),
+    `## Findings to check\n\n${findings}`,
+  ].join('\n\n');
+}
+
 export function docsSection(docs: { paths: string[]; notes: string } | null, external: { repo: string; dir: string }[]): string {
   const lines = ['## Where the docs are'];
   if (docs?.paths.length) lines.push(`In this repository: ${docs.paths.map((p) => `\`${p}\``).join(', ')}.`);

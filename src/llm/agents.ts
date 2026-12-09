@@ -53,18 +53,28 @@ function failure(provider: Provider, res: CliResult, detail: string): Error {
 const NAME: Record<Provider, string> = { claude: 'Claude', codex: 'Codex' };
 const CODEX_TOO_LARGE = /"input_error_code"\s*:\s*"input_too_large"[^}]*?"max_chars"\s*:\s*(\d+)[^}]*?"actual_chars"\s*:\s*(\d+)/;
 const CLAUDE_TOO_LONG = /\bprompt is too long\b/i;
+// What Codex accepts as one run's input (instructions plus prompt), in characters.
+export const CODEX_MAX_INPUT_CHARS = 1_048_576;
 
-// The PR's review input is over what the model accepts. Say so plainly: the raw error reads
-// like a crash, and retrying the same PR fails the same way.
-export function tooLarge(provider: Provider, tail: string): Error | null {
+// The review input is over what the model accepts. Retrying the same PR fails the same way,
+// so the job fails at once instead of trying again.
+export class InputTooLarge extends Error {}
+
+const tooLargeMessage = (provider: Provider, actual?: number, max?: number) =>
+  actual !== undefined && max !== undefined
+    ? `PR too large to review: the review input is ${actual.toLocaleString('en-US')} characters, over ${NAME[provider]}'s limit of ${max.toLocaleString('en-US')}. Retrying won't help; split the PR or review it by hand.`
+    : `PR too large to review: the review input is over ${NAME[provider]}'s context limit. Retrying won't help; split the PR or review it by hand.`;
+
+// Checked before a run starts, so a run that can't fit isn't started at all.
+export function inputTooLarge(provider: Provider, chars: number): InputTooLarge | null {
+  return provider === 'codex' && chars > CODEX_MAX_INPUT_CHARS ? new InputTooLarge(tooLargeMessage(provider, chars, CODEX_MAX_INPUT_CHARS)) : null;
+}
+
+// The same, read from a CLI's error output. Say it plainly: the raw error reads like a crash.
+export function tooLarge(provider: Provider, tail: string): InputTooLarge | null {
   const codex = provider === 'codex' ? CODEX_TOO_LARGE.exec(tail) : null;
-  if (codex) {
-    const [max, actual] = [Number(codex[1]), Number(codex[2])].map((n) => n.toLocaleString('en-US'));
-    return new Error(`PR too large to review: the review input is ${actual} characters, over ${NAME[provider]}'s limit of ${max}. Retrying won't help; split the PR or review it by hand.`);
-  }
-  if (provider === 'claude' && CLAUDE_TOO_LONG.test(tail)) {
-    return new Error(`PR too large to review: the review input is over ${NAME[provider]}'s context limit. Retrying won't help; split the PR or review it by hand.`);
-  }
+  if (codex) return new InputTooLarge(tooLargeMessage(provider, Number(codex[2]), Number(codex[1])));
+  if (provider === 'claude' && CLAUDE_TOO_LONG.test(tail)) return new InputTooLarge(tooLargeMessage(provider));
   return null;
 }
 

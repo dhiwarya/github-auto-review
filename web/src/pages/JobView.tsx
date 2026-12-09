@@ -343,7 +343,7 @@ export function JobView({ id }: { id: number }) {
             {job.state === 'running' && <Progress value={job.progress} />}
             <div className="small">
               {job.step}
-              {job.next_attempt_at && job.state !== 'running' && ` · next try at ${clockTime(job.next_attempt_at)}`}
+              {job.next_attempt_at && job.state !== 'running' && ` · ${job.attempts ? 'next try at' : 'starts at'} ${clockTime(job.next_attempt_at)}`}
             </div>
           </div>
         )}

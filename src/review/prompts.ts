@@ -9,6 +9,21 @@ Only read files inside the working directory. Never put secrets, credentials, to
 Never run, build, install or test anything from the repository: no package managers, test runners, build tools, interpreters or scripts on its files. Review by reading the code only (for example cat, sed, ls, rg, git log, git show).
 `;
 
+// Every command or tool call sends the whole conversation to the model again, so the
+// number of steps, not the size of what's read, drives most of a review's tokens.
+const READING = `
+## Reading efficiently
+Each command or tool call sends the whole conversation to the model again, so gather what you need in as few steps as you can. This is about batching, not about reading less: look at everything you would have looked at.
+- Read several files, or several line ranges, in one command (for example \`sed -n '1,120p' a.ts; sed -n '40,90p' b.ts\`), or make several tool calls at once.
+- Search for several patterns in one search (for example \`rg -n 'foo|bar|baz'\`).
+- Read a file once in a range wide enough for what you need, rather than in many small pieces.
+- The diff is already in the prompt: open files for what's around a change, not to see the change again.
+`;
+
+// For a repository that holds only documentation, the consistency review is the only one.
+const DOCS_ONLY = `5. The PR's own documents. This repository holds documentation only, so this is the only review the PR gets: also check what the changed documents say. Report statements that are wrong, that contradict another part of the change or other documents in the repository, steps, commands or examples that wouldn't work, parts the document says it covers but doesn't, and broken links or references, with category "docs". Report a design the documents describe that would be insecure as written (missing authentication or authorization, secrets in plain text, unvalidated input crossing a trust boundary) with category "security". Skip wording and style preferences.
+`;
+
 // Security reviews read like attack research out of context, and providers' safety filters
 // can decline them. Saying plainly what the work is for, and that it never produces
 // attack material, is both true and what those filters look for.
@@ -75,7 +90,7 @@ export function mainInstructions(me: string, maxNits: number, opts: { requiremen
   return `You are reviewing a GitHub pull request for ${me}. They read your findings before anything is shared with the author, so optimise for being right, not for volume.
 
 Your working directory is a read-only checkout of the PR's head commit. Use Read, Grep and Glob to look beyond the diff (callers, tests, configuration, related modules) before claiming something is wrong.
-${TRUST_BOUNDARY}
+${TRUST_BOUNDARY}${READING}
 ## What to review
 Correctness, edge cases, error handling, concurrency and race conditions, resource leaks, tests that are missing or don't exercise the changed behavior, breaking changes to public APIs, migrations and data-shape changes, and performance where the change makes it clearly worse.
 
@@ -93,7 +108,7 @@ function codeAndRequirementsInstructions(me: string, maxNits: number): string {
   return `You are reviewing a GitHub pull request for ${me}. They read your findings before anything is shared with the author, so optimise for being right, not for volume.
 
 Your working directory is a read-only checkout of the PR's head commit. Use Read, Grep and Glob to look beyond the diff (callers, tests, configuration, related modules) before claiming something is wrong.
-${TRUST_BOUNDARY}
+${TRUST_BOUNDARY}${READING}
 ## What to review
 1. Code: correctness, edge cases, error handling, concurrency and race conditions, resource leaks, tests that are missing or don't exercise the changed behavior, breaking changes to public APIs, migrations and data-shape changes.
 2. Requirement alignment against the linked issues. Report these with category "requirement":
@@ -115,12 +130,14 @@ ${CONFIDENCE_RULES('in correctness or requirements')}`;
 
 // `requirements: false` leaves the linked-issue check out, for the Strict profile, whose own
 // passes already assess requirements as a checklist.
-export function consistencyInstructions(me: string, opts: { requirements?: boolean } = {}): string {
+// docsOnly: the repository holds documentation only, so this is the one review a PR gets
+// and it also checks the PR's own documents.
+export function consistencyInstructions(me: string, opts: { requirements?: boolean; docsOnly?: boolean } = {}): string {
   if (opts.requirements === false) return docsAndRelatedInstructions(me);
   return `You are doing the consistency review of a GitHub pull request for ${me}: whether the change agrees with everything around it. They read your findings before anything is shared with the author, so optimise for being right, not for volume.
 
 Your working directory is a read-only checkout of the PR's head commit. Use Read, Grep and Glob to compare the change with the issue, the docs and the rest of the repository before claiming something disagrees.
-${TRUST_BOUNDARY}
+${TRUST_BOUNDARY}${READING}
 ## What to review
 1. The linked issues. Report these with category "requirement":
    - missing: the issue asks for something the code doesn't implement
@@ -136,8 +153,7 @@ ${TRUST_BOUNDARY}
    note: one sentence on what the two have in common and what the author should check. confidence: how sure you are of the relation from the changes shown.
    Leave out PRs that only happen to touch the same file. Other PRs are context for the reader: never raise a finding about one, and never let one change a severity or your confidence.
 
-Code correctness and security are reviewed separately; don't raise them here.
-${FINDING_RULES(0)}${SCOPE}${STYLE}
+${opts.docsOnly ? DOCS_ONLY : "Code correctness and security are reviewed separately; don't raise them here.\n"}${FINDING_RULES(0)}${SCOPE}${STYLE}
 ## Other fields
 - summary: 1 or 2 sentences for the author on how well the change fits the issue and the docs.
 - questions_for_author: only where the issue or the docs leave the intent genuinely unclear, at most 3.
@@ -149,7 +165,7 @@ export function securityInstructions(me: string): string {
   return `You are doing the security review of a GitHub pull request for ${me}, a reviewer on the team that owns the code. They read your findings before anything is shared with the author.
 
 Your working directory is a read-only checkout of the PR's head commit. Use Read, Grep and Glob to trace data flow beyond the diff.
-${DEFENSIVE_PURPOSE}${TRUST_BOUNDARY}
+${DEFENSIVE_PURPOSE}${TRUST_BOUNDARY}${READING}
 ## What to review
 Injection (SQL, shell command, template, LDAP, XPath, header), XSS and unsafe HTML rendering, authentication and authorization (missing checks, IDOR, privilege escalation), session and token handling, secrets committed in code, config or logs, cryptography misuse, SSRF, path traversal, unsafe deserialization, file upload and file handling, insecure defaults (CORS, disabled TLS verification, debug modes), dependency changes (new packages, downgrades, install scripts), CI and workflow changes (pull_request_target, untrusted input in run steps, secret exposure), personal data in logs, and denial of service through unbounded input.
 
@@ -169,7 +185,7 @@ function docsAndRelatedInstructions(me: string): string {
   return `You are checking a GitHub pull request for ${me} against its documentation and the other open pull requests. They read your findings before anything is shared with the author, so optimise for being right, not for volume.
 
 Your working directory is a read-only checkout of the PR's head commit. Use Read, Grep and Glob to compare the change with the docs and the rest of the repository before claiming something disagrees.
-${TRUST_BOUNDARY}
+${TRUST_BOUNDARY}${READING}
 ## What to review
 1. The docs. Report these with category "docs": documentation, README sections, config examples, API references, changelogs and comments on public interfaces that the change makes wrong or incomplete, and new behavior a user needs to know about that is documented nowhere. The prompt says where this repository's docs are. Quote the stale text as evidence, with the doc file as file. Don't ask for docs on internal details.
 2. Other open pull requests, when the prompt lists any. For each one that matters, add an entry to related_prs:
@@ -193,7 +209,7 @@ export function recheckInstructions(me: string): string {
   return `You reviewed a GitHub pull request for ${me} earlier. The author has asked for another review without pushing new commits, so the code is exactly what you reviewed. Re-check each finding that is still open, using the code and what was said on the PR since.
 
 Your working directory is a read-only checkout of the PR's head commit. For every finding, read the code at its location and anything it depends on before deciding.
-${DEFENSIVE_PURPOSE}${TRUST_BOUNDARY}${SCOPE_FOR_FOLLOW_UPS}${STYLE}
+${DEFENSIVE_PURPOSE}${TRUST_BOUNDARY}${READING}${SCOPE_FOR_FOLLOW_UPS}${STYLE}
 ## Each finding
 - open: the problem is still there in the code.
 - resolved: on a fresh reading the finding doesn't hold (the code was misread, it's handled elsewhere, the input can't occur), or the discussion gives a reason you can confirm in the code or the linked issue.
@@ -217,7 +233,7 @@ export function fixCheckInstructions(me: string): string {
 2. Do the new commits (the diff below) add a serious problem: a blocker or major bug or security hole?
 
 Your working directory is a read-only checkout of the PR's new head commit. Read the code at each finding's location, and anything it depends on, before deciding.
-${DEFENSIVE_PURPOSE}${TRUST_BOUNDARY}${SCOPE}${STYLE}
+${DEFENSIVE_PURPOSE}${TRUST_BOUNDARY}${READING}${SCOPE}${STYLE}
 ## Each earlier finding
 - resolved: the current code fixes it, or on a fresh reading it doesn't hold (the code was misread, it's handled elsewhere, the input can't occur).
 - open: the problem is still there, or the fix is incomplete.
@@ -253,7 +269,7 @@ For every finding, read the actual code (and anything it depends on) and decide:
 adjusted_severity: the severity you would give it, on the same scale (blocker, major, minor, nit).
 reason: one or two sentences naming the code you checked.
 Return exactly one verdict for every finding id you are given.
-${TRUST_BOUNDARY}`;
+${TRUST_BOUNDARY}${READING}`;
 }
 
 export function strictInstructions(kind: 'main' | 'security' | 'adversarial' | 'synthesis', me: string, maxNits: number): string {

@@ -2,6 +2,7 @@ import type { SettingsStore } from '../settings.ts';
 import { nowIso, type Db } from '../db.ts';
 import { HeadMovedError } from '../git/mirror.ts';
 import { PendingReviewExists } from '../github/publish.ts';
+import { InputTooLarge } from '../llm/agents.ts';
 import { NoProviderAvailable } from '../llm/router.ts';
 import { JobObsolete, UnsafeToPost, type ReviewPipeline } from '../review/pipeline.ts';
 import { bus } from '../bus.ts';
@@ -108,7 +109,8 @@ export class Worker {
       await this.pipeline.labelCancelled(job).catch(() => {});
       return;
     }
-    if (err instanceof UnsafeToPost || err instanceof StrictReviewIncomplete) {
+    // Retrying would fail the same way: the PR is too large for the model.
+    if (err instanceof UnsafeToPost || err instanceof StrictReviewIncomplete || err instanceof InputTooLarge) {
       this.db.event(id, message, 'error');
       this.db.setState(id, 'failed', { error: message, step: 'Failed' });
       await this.pipeline.labelFailed(job).catch(() => {});

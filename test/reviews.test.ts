@@ -213,7 +213,22 @@ describe('choosing the reviews', { skip: process.platform === 'win32' && 'uses P
     assert.match(runs.find((r) => r.purpose === 'main')!.instructions, /never use the categories "requirement" or "docs"/);
   });
 
-  it('looks the change up in the repo context and gives it to every review', async () => {
+  it('gives a docs-only repo one review that also checks the documents, without lowering confidence for the others', async () => {
+    const { db, cfg } = fresh('docsonly');
+    const settings = setRepo(cfg, 'acme/api', { docsOnly: true, reviews: { code: true, security: true, consistency: false } });
+    assert.deepEqual(settings.reviews, ['consistency'], 'docs-only overrides the ticked reviews');
+    const { router, runs } = fakeRouter({ consistency: review({ spec_alignment: { status: 'no_spec', notes: '' } }) });
+    const j = job(db, settings.reviews.join(','));
+    await new ReviewPipeline(fakeGitHub(base, head), cfg, db, router, cache).run(j, new AbortController().signal);
+
+    assert.deepEqual(runs.map((r) => r.purpose), ['consistency']);
+    assert.match(runs[0].instructions, /This repository holds documentation only, so this is the only review the PR gets/);
+    const done = db.job(j.id)!;
+    assert.equal(done.state, 'done');
+    assert.doesNotMatch(done.confidence_notes ?? '', /No code review ran|No security review ran/);
+  });
+
+  it('looks the change up in the repo context and gives it to the reviews that judge behavior', async () => {
     const { db, cfg } = fresh('ctx');
     setRepo(cfg, 'acme/api', { context: { id: 'ctx00001', sources: [{ repo: 'acme/handbook', path: '' }], notes: 'Amounts are in cents.' } });
     const { router, runs } = fakeRouter({ main: review(), security: review() });
@@ -222,7 +237,11 @@ describe('choosing the reviews', { skip: process.platform === 'win32' && 'uses P
     await new ReviewPipeline(fakeGitHub(base, head), cfg, db, router, cache, context).run(j, new AbortController().signal);
 
     assert.equal(runs.length, 2);
-    for (const run of runs) {
+    // The security review reads the code; the project's design notes aren't sent to it.
+    const security = runs.find((r) => r.purpose === 'security')!;
+    assert.doesNotMatch(security.prompt, /## Project context/);
+    assert.match(security.prompt, /diff --git/);
+    for (const run of runs.filter((r) => r.purpose !== 'security')) {
       assert.match(run.prompt, /## Project context/);
       assert.match(run.prompt, /2 documents, from acme\/handbook@[0-9a-f]{7}/);
       assert.match(run.prompt, /From the repository's reviewer: Amounts are in cents\./);

@@ -12,11 +12,12 @@ import type { GitHub } from '../github/client.ts';
 import { removeLabel, showLabel } from '../github/labels.ts';
 import { getLinkedRefs, getPr, listDiscussion, listPrFiles, type PrComment, type PrInfo } from '../github/prs.ts';
 import { myVerdict, PendingReviewExists, isOwnComment, postReview, type InlineComment, type ReviewEvent } from '../github/publish.ts';
+import { inputTooLarge } from '../llm/agents.ts';
 import { NoProviderAvailable, type Router } from '../llm/router.ts';
 import { containsSecret, ownSecrets } from '../secrets.ts';
 import { PASS_OF, REVIEW_TYPES, reviewsOf, type Confidence, type Evidence, type Finding, type Job, type PostPreview, type Provider, type ReviewMode, type ReviewType } from '../types.ts';
 import { assess, atLeast, INJECTION_NOTE, openBlockers } from './confidence.ts';
-import { buildContext, docsSection, fence, openFindingsSection, recheckPrompt, refsEvidence, type ReviewContext } from './context.ts';
+import { buildContext, docsSection, fence, openFindingsSection, recheckPrompt, refsEvidence, verifyPrompt, type ReviewContext } from './context.ts';
 import { countsLine, distinctQuestions, inlineBody, renderReview, type Decision, type ReviewParts } from './format.ts';
 import { consistencyInstructions, fixCheckInstructions, mainInstructions, recheckInstructions, securityInstructions, verifyInstructions } from './prompts.ts';
 import { relatedAlerts, relatedCandidates, relatedSection, type RelatedCandidate } from './related.ts';
@@ -195,13 +196,21 @@ export class ReviewPipeline {
 
       const brief: Record<ReviewType, { instructions: string; prompt: string; schema: object }> = {
         code: { instructions: mainInstructions(ctx.me, cfg.limits.maxNits), prompt: ctx.prompt, schema: reviewSchema },
-        security: { instructions: securityInstructions(ctx.me), prompt: ctx.prompt, schema: reviewSchema },
-        consistency: { instructions: consistencyInstructions(ctx.me, { requirements: !strict }), prompt: consistencyPrompt, schema: consistencySchema },
+        // The project's design notes are for judging behavior and docs; a security review reads the code.
+        security: { instructions: securityInstructions(ctx.me), prompt: ctx.withoutProjectContext ?? ctx.prompt, schema: reviewSchema },
+        consistency: { instructions: consistencyInstructions(ctx.me, { requirements: !strict, docsOnly: cfg.docsOnly && !strict }), prompt: consistencyPrompt, schema: consistencySchema },
       };
       this.step(job, fixCheck ? `Checking ${previous.length} earlier finding(s) against the new commits` : strict ? `Strict review: code, security and an independent review${reviews.includes('consistency') ? ', then docs and other PRs' : ''}` : `Reviewing: ${reviews.join(', ')}`, 25);
       const strictResult = strict ? await runStrictReview({ job, ctx, cfg, db: this.db, router: this.router, task, placeOpts }) : null;
       // In Strict the engine above did code and security; only the consistency extras are left.
       const separate = strict ? reviews.filter((r) => r === 'consistency') : reviews;
+      // The reviews run side by side. One that can't fit its model would fail at once and take
+      // the others down with it, so none starts.
+      const first = strict ? cfg.models.provider : cfg.providerOrder()[0];
+      for (const type of separate) {
+        const oversize = inputTooLarge(first, brief[type].instructions.length + brief[type].prompt.length);
+        if (oversize) throw oversize;
+      }
       let done = 0;
       const progress = () => this.db.updateJob(job.id, { progress: (strict ? 68 : 25) + Math.round((++done * (strict ? 2 : 44)) / separate.length) });
       const ran = await Promise.all(
@@ -354,7 +363,8 @@ export class ReviewPipeline {
         openEarlier: stillOpen,
         // Strict assesses the linked issue itself, so nothing that affects confidence is skipped.
         // A fix check covers only the new commits; the whole PR had its full review before.
-        notRun: strict || fix ? [] : REVIEW_TYPES.filter((r) => !reviews.includes(r)),
+        // A docs-only repo has no code to review, so only the one review it gets counts.
+        notRun: strict || fix ? [] : REVIEW_TYPES.filter((r) => !reviews.includes(r) && !(cfg.docsOnly && r !== 'consistency')),
         specStatus: spec.status,
         questions: questions.length,
         large: !strict && ctx.large,
@@ -458,6 +468,7 @@ export class ReviewPipeline {
         this.db.event(job.id, `Project context: ${result.hits.length} section(s) from ${new Set(result.hits.map((h) => h.path)).size} document(s), out of ${result.docs} in the baseline`);
       }
       if (saved.section) {
+        ctx.withoutProjectContext = ctx.prompt;
         ctx.prompt += `\n\n${saved.section}`;
         if (ctx.contextPrompt) ctx.contextPrompt += `\n\n${saved.section}`;
       }
@@ -695,7 +706,7 @@ export class ReviewPipeline {
       const res = await this.router.run(job.id, 'verify', {
         ...task,
         instructions: verifyInstructions(),
-        prompt: `${ctx.prompt}\n\n## Findings to check\n\n${list}`,
+        prompt: verifyPrompt(ctx, toVerify.map(({ c }) => c.file), list),
         schema: verifySchema,
       }, { config: cfg });
       const parsed = VerifyOut.safeParse(res.output);

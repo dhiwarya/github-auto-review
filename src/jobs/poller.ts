@@ -208,9 +208,24 @@ export class Poller {
     return answered && settled ? 'recheck' : null;
   }
 
+  // Reviews GitHub started for this PR in the last 24 hours, when that reaches the daily
+  // limit. Jobs cancelled or skipped before they ran don't count.
+  private overDailyLimit(repo: string, number: number): string | null {
+    const limit = this.cfg.schedule.maxReviewsPerPrPerDay;
+    if (!limit) return null;
+    const since = new Date(Date.now() - 24 * 3600_000).toISOString();
+    const n = this.db.get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM jobs WHERE repo = ? COLLATE NOCASE AND pr_number = ? AND source = 'request'
+         AND state NOT IN ('skipped', 'cancelled') AND created_at >= ?`,
+      repo, number, since,
+    )?.n ?? 0;
+    return n >= limit ? `reviewed ${n} times in the last 24 hours (the limit is ${limit}); start a review from the dashboard to review it again` : null;
+  }
+
   // Re-checks the open findings on the PR's current commit, which was already reviewed.
   enqueueRecheck(pr: PrInfo, source: Job['source']): Job {
     const lastDone = this.db.jobsForPr(pr.repo, pr.number).find((j) => j.head_sha === pr.headSha && j.state === 'done');
+    const overLimit = source === 'request' ? this.overDailyLimit(pr.repo, pr.number) : null;
     const job = this.db.insertJob({
       repo: pr.repo,
       pr_number: pr.number,
@@ -224,11 +239,17 @@ export class Poller {
       mode: this.cfg.forRepo(pr.repo).mode,
       source,
       dry_run: this.cfg.forRepo(pr.repo).dryRun ? 1 : 0,
-      state: 'queued',
+      state: overLimit ? 'skipped' : 'queued',
+      skip_reason: overLimit,
       additions: pr.additions,
       deletions: pr.deletions,
       changed_files: pr.changedFiles,
     });
+    if (overLimit) {
+      this.db.event(job.id, `Not re-checked: ${overLimit}`);
+      bus.overviewChanged();
+      return job;
+    }
     const why = source === 'manual' ? 'Re-check requested from the dashboard' : 'Review requested again';
     this.db.event(job.id, `${why} with no new commits since ${pr.headSha.slice(0, 7)}${lastDone ? ` (job ${lastDone.id})` : ''}: re-checking the open findings`);
     bus.overviewChanged();
@@ -337,9 +358,25 @@ export class Poller {
 
     // Follow-up reviews only look at commits since the last completed review of the same kind.
     const lastDone = existing.find((j) => j.state === 'done' && j.dry_run === base.dry_run);
+    if (source === 'request') {
+      const overLimit = this.overDailyLimit(pr.repo, pr.number);
+      if (overLimit) {
+        const job = this.db.insertJob({ ...base, since_sha: lastDone?.head_sha ?? null, state: 'skipped', skip_reason: overLimit });
+        this.db.event(job.id, `Not reviewed: ${overLimit}`);
+        bus.overviewChanged();
+        return job;
+      }
+    }
     const job = this.db.insertJob({ ...base, since_sha: lastDone?.head_sha ?? null, state: 'queued' });
     this.db.event(job.id, `Queued ${lastDone ? `follow-up review since ${lastDone.head_sha.slice(0, 7)}` : 'review'} (${base.mode}${base.dry_run ? ', dry run' : ''})`);
+    // A push often comes with more right behind it. Waiting for the PR to go quiet gives a
+    // series of pushes one review: a newer commit cancels this job before it starts.
+    const settleMin = this.cfg.schedule.settleMin;
+    if (source === 'request' && settleMin > 0) {
+      const at = new Date(Date.now() + settleMin * 60_000).toISOString();
+      this.db.updateJob(job.id, { next_attempt_at: at, step: `Starts once the PR has had no new commits for ${settleMin} min` });
+    }
     bus.overviewChanged();
-    return job;
+    return this.db.job(job.id)!;
   }
 }
