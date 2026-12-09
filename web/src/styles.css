@@ -1526,3 +1526,180 @@ textarea {
   min-width: 32px;
   font-variant-numeric: tabular-nums;
 }
+
+/* Usage at API prices (Leaderboard). The two series colours are the only colour in the
+   app: data needs identity that black and white can't give. Validated for both surfaces. */
+.usage {
+  --series-claude: #eb6834;
+  --series-codex: #6250d6;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 20px;
+}
+:root[data-theme='dark'] .usage {
+  --series-claude: #d95926;
+  --series-codex: #9085e9;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .usage {
+    --series-claude: #d95926;
+    --series-codex: #9085e9;
+  }
+}
+.usage-head {
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.usage-head h2 {
+  margin: 0;
+}
+.usage-body {
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) minmax(0, 2fr);
+  gap: 32px;
+}
+@media (max-width: 760px) {
+  .usage-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.usage-total {
+  font-size: 40px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+.usage-providers {
+  list-style: none;
+  padding: 0;
+  margin: 16px 0 0;
+  display: grid;
+  gap: 14px;
+}
+.usage-provider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.usage-num {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.usage-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex: none;
+}
+.usage-dot.usage-claude,
+.usage-seg.usage-claude {
+  background: var(--series-claude);
+}
+.usage-dot.usage-codex,
+.usage-seg.usage-codex {
+  background: var(--series-codex);
+}
+.usage-daily-head {
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.usage-chart {
+  padding-left: 64px;
+}
+.usage-plot {
+  position: relative;
+  height: 220px;
+}
+.usage-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.usage-gridline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-top: 1px solid var(--line);
+}
+.usage-gridline span {
+  position: absolute;
+  right: calc(100% + 8px);
+  transform: translateY(-50%);
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.usage-bars {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: flex-end;
+}
+.usage-col {
+  flex: 1 1 0;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  outline: none;
+}
+.usage-col.hover,
+.usage-col:focus-visible {
+  background: var(--subtle);
+}
+.usage-stack {
+  width: 70%;
+  max-width: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.usage-seg {
+  min-height: 1px;
+}
+.usage-seg:first-child {
+  border-radius: 4px 4px 0 0;
+}
+.usage-tip {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  background: var(--bg);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  font-size: 12px;
+  min-width: 150px;
+  pointer-events: none;
+  z-index: 2;
+}
+.usage-tip-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+.usage-tip-total {
+  border-top: 1px solid var(--line);
+  padding-top: 4px;
+}
+.usage-axis {
+  display: flex;
+  margin-top: 6px;
+}
+.usage-axis span {
+  flex: 1 1 0;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: visible;
+  text-align: center;
+  min-width: 0;
+}
+.usage-table {
+  max-height: 260px;
+  overflow: auto;
+}

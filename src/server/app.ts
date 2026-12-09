@@ -23,6 +23,7 @@ import type { Router } from '../llm/router.ts';
 import { PostRefused, type ReviewPipeline } from '../review/pipeline.ts';
 import { REVIEW_TYPES, type HistoryPage, type Job, type JobDetail, type JobState, type LeaderboardKind, type Overview, type PrRereviewResult, type StreamMessage } from '../types.ts';
 import { leaderboard } from './leaderboard.ts';
+import { usageSummary } from './usage.ts';
 
 interface Deps {
   cfg: SettingsStore;
@@ -348,6 +349,14 @@ export async function createServer(deps: Deps, webDist = WEB_DIST) {
     if (!contextEntry(req.params.id)) return reply.code(404).send({ error: 'Unknown context' });
     const terms = queryTerms({ title: req.query.q ?? '', issues: [], files: [], addedLines: [] });
     return deps.context.retrieve(req.params.id, terms, cfg.limits.contextChars);
+  });
+
+  // Model usage at API prices. tz: the viewer's minutes east of UTC, so days are theirs.
+  app.get<{ Querystring: { days?: string; tz?: string } }>('/api/usage', async (req, reply) => {
+    const days = Number(req.query.days ?? 30);
+    const tz = Number(req.query.tz ?? 0);
+    if (![0, 7, 30, 90].includes(days) || !Number.isInteger(tz) || Math.abs(tz) > 14 * 60) return reply.code(400).send({ error: 'Send days (0, 7, 30 or 90) and tz in minutes' });
+    return usageSummary(db, days, tz);
   });
 
   app.get<{ Params: { kind: string } }>('/api/leaderboard/:kind', async (req, reply) => {

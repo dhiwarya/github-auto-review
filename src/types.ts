@@ -435,6 +435,21 @@ export interface PrRow {
   activeJobId: number | null;
 }
 
+// Model usage at API prices, for the Leaderboard page. An estimate: reviews run on
+// subscriptions, which bill differently.
+export interface UsageSummary {
+  days: number; // 0: everything
+  total: number; // USD
+  reviews: number;
+  runs: number;
+  cacheHitRate: number | null;
+  providers: { provider: Provider; cost: number; share: number; tokens: number; runs: number }[];
+  daily: { date: string; claude: number; codex: number }[];
+  // Runs that reported no tokens (most failed early), and runs whose model has no known price.
+  noTokens: number;
+  unpriced: { runs: number; models: string[] };
+}
+
 // One open (or recently merged) PR for the Auto-merge page, whoever reviewed it.
 export interface MergeAllRow {
   repo: string;

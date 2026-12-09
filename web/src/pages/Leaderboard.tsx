@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { Leaderboard, LeaderboardKind } from '../../../src/types.ts';
 import { getJson, useStream } from '../api.ts';
 import { compact, duration } from '../ui.tsx';
+import { UsagePanel } from './Usage.tsx';
 
 const TABS: { kind: LeaderboardKind; label: string; blurb: string; keyLabel: string; defaultSort: string }[] = [
   {
@@ -74,6 +75,7 @@ export function LeaderboardPage({ kind }: { kind: LeaderboardKind }) {
 
   return (
     <div className="stack">
+      <UsagePanel />
       <div className="page-intro">
         <nav className="subtabs" aria-label="Leaderboards">
           {TABS.map((t) => (

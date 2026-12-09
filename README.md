@@ -310,6 +310,7 @@ The browser caches dashboard files, and the server compresses larger files and J
 
   Below that: every finding (including discarded ones and why), the timeline and the review text. In dry run, the review text is what would have been posted.
 - **Leaderboard:**
+  - **Usage at API prices:** what the reviews' tokens would cost on the API, for the last 7, 30 or 90 days or all time: the total, the split between Claude and Codex, the cache hit rate, and cost per day as a chart or a table. Reviews run on your subscriptions, so this is an estimate for comparison. Claude runs use the Claude CLI's own estimate; Codex runs are priced from their tokens with the prices in `src/llm/pricing.ts`. Runs without token data, or with a model that has no known price, are left out and counted.
   - **Models:** keep rate per model and pass, refuted findings, findings with bad evidence, speed, failures, and average tool calls and tokens per run.
   - **Repos:** clean-PR rate, findings per PR, blockers, security findings, requirement gaps.
   - **Authors:** the same metrics per author. They stay on your machine.
