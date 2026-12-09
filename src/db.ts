@@ -169,6 +169,36 @@ CREATE TABLE IF NOT EXISTS pull_requests (
   PRIMARY KEY (repo, number)
 );
 
+-- Every open PR in a repo with "Merge approved PRs" on, whoever reviewed it: its reviewers'
+-- standing and what the merger did. See jobs/merge-all.ts.
+CREATE TABLE IF NOT EXISTS merge_all_prs (
+  repo TEXT NOT NULL COLLATE NOCASE,
+  number INTEGER NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL DEFAULT '',
+  author TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL,
+  draft INTEGER NOT NULL DEFAULT 0,
+  head_sha TEXT NOT NULL DEFAULT '',
+  base_ref TEXT NOT NULL DEFAULT '',
+  mergeable_state TEXT,
+  approvals TEXT NOT NULL DEFAULT '[]',
+  objections TEXT NOT NULL DEFAULT '[]',
+  pending TEXT NOT NULL DEFAULT '[]',
+  approved_at TEXT,
+  gh_updated_at TEXT,
+  checked_at TEXT NOT NULL,
+  hold INTEGER NOT NULL DEFAULT 0,
+  note TEXT,
+  failed_sha TEXT,
+  failed_at TEXT,
+  updated_from_sha TEXT,
+  merged_at TEXT,
+  merged_by TEXT,
+  merged_by_app INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (repo, number)
+);
+
 CREATE TABLE IF NOT EXISTS questions (
   id INTEGER PRIMARY KEY,
   repo TEXT NOT NULL COLLATE NOCASE,

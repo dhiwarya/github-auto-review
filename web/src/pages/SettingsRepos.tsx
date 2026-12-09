@@ -132,8 +132,8 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
 
   const copyFrom = (from: RepoConfig) =>
     set((r) => {
-      const { dryRun, mode, profile, reviews, followUp, approval, merge, answers, labels, skipAuthors, excludeGlobs, stalePrDays } = structuredClone(from);
-      Object.assign(r, { dryRun, mode, profile, reviews, followUp, approval, merge, answers, labels, skipAuthors, excludeGlobs, stalePrDays });
+      const { dryRun, mode, profile, reviews, followUp, approval, merge, mergeAll, answers, labels, skipAuthors, excludeGlobs, stalePrDays } = structuredClone(from);
+      Object.assign(r, { dryRun, mode, profile, reviews, followUp, approval, merge, mergeAll, answers, labels, skipAuthors, excludeGlobs, stalePrDays });
     });
 
   return (
@@ -299,6 +299,43 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
               hint="Only branches in this repo, not forks."
             />
             <p className="small muted">The GitHub login needs write access to merge. For a fine-grained token, that's Contents: write.</p>
+          </>
+        )}
+      </Section>
+
+      <Section title="Merge approved PRs (all PRs)" description="Merges any open PR here, not only ones you reviewed. Off by default.">
+        <Toggle
+          checked={repo.mergeAll.enabled}
+          onChange={(v) => set((r) => void (r.mergeAll.enabled = v))}
+          label={<strong>Merge every approved PR</strong>}
+          hint="Merges once more than half of the PR's reviewers approved (everyone requested plus everyone who reviewed; a team counts once; the author never counts) and nobody's latest review asks for changes, and GitHub says it can merge. Updates a branch that is behind its base first. Never comments, reviews or labels. See and hold PRs on the Auto-merge page."
+        />
+        {repo.mergeAll.enabled && (
+          <>
+            {repo.dryRun && <p className="small muted">Nothing merges until you turn off dry run.</p>}
+            <Field label="Merge method" hint="The repo must allow it in its GitHub settings.">
+              <Segmented
+                label="Merge method"
+                value={repo.mergeAll.method}
+                onChange={(v) => set((r) => void (r.mergeAll.method = v))}
+                options={[
+                  ['squash', 'Squash'],
+                  ['merge', 'Merge commit'],
+                  ['rebase', 'Rebase'],
+                ]}
+              />
+            </Field>
+            <Field
+              label="Don't merge PRs into"
+              hint="Base branches, one per line. Patterns such as release/* work. Leave empty to merge into any branch."
+              error={err('mergeAll.excludeBranches')}
+            >
+              <ListInput value={repo.mergeAll.excludeBranches} onChange={(v) => set((r) => void (r.mergeAll.excludeBranches = v))} />
+            </Field>
+            <Field label="Wait after the approval" hint="Time to hold it from the Auto-merge page. Counts from the latest approval." error={err('mergeAll.delayMin')}>
+              <NumberInput value={repo.mergeAll.delayMin} min={0} max={1440} suffix="minutes" onChange={(v) => set((r) => void (r.mergeAll.delayMin = v))} />
+            </Field>
+            <p className="small muted">The GitHub login needs write access to update branches and merge.</p>
           </>
         )}
       </Section>

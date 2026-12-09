@@ -15,6 +15,7 @@ import type { RepoCache } from '../git/mirror.ts';
 import type { GitHub } from '../github/client.ts';
 import { getPr } from '../github/prs.ts';
 import type { Poller } from '../jobs/poller.ts';
+import type { MergeAll } from '../jobs/merge-all.ts';
 import type { PrTracker } from '../jobs/prs.ts';
 import type { QuestionWatcher } from '../jobs/questions.ts';
 import type { Worker } from '../jobs/worker.ts';
@@ -40,6 +41,7 @@ interface Deps {
   cache: RepoCache;
   prs: PrTracker;
   questions: QuestionWatcher;
+  mergeAll?: MergeAll;
 }
 
 // Uploaded context: markdown and plain text, up to 20 MB and 3,000 files at a time.
@@ -175,6 +177,20 @@ export async function createServer(deps: Deps, webDist = WEB_DIST) {
   app.get('/api/prs', async () => deps.prs.rows());
 
   app.get('/api/questions', async () => deps.questions.rows());
+
+  // Every open PR in repos where "Merge approved PRs" is on, and what it merged lately.
+  app.get('/api/merge-all', async (_req, reply) => {
+    if (!deps.mergeAll) return reply.code(404).send({ error: 'Not available' });
+    return deps.mergeAll.page();
+  });
+
+  // Hold or resume the merger for one PR. Resuming also retries a failure.
+  app.post<{ Body: { repo?: unknown; number?: unknown; hold?: unknown } }>('/api/merge-all/hold', async (req, reply) => {
+    const { repo, number, hold } = req.body ?? {};
+    if (typeof repo !== 'string' || typeof number !== 'number' || typeof hold !== 'boolean') return reply.code(400).send({ error: 'Send repo, number and hold' });
+    if (!deps.mergeAll?.setHold(repo, number, hold)) return reply.code(404).send({ error: "That PR hasn't been checked on GitHub yet" });
+    return { ok: true };
+  });
 
   // Hold or resume auto-merge for one PR. Resuming also retries a failed merge.
   app.post<{ Body: { repo?: unknown; number?: unknown; hold?: unknown } }>('/api/prs/hold', async (req, reply) => {

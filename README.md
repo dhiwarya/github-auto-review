@@ -186,6 +186,17 @@ PRs into excluded base branches are never auto-merged. The default list is `main
 
 The app merges only the commit that was approved: if a push lands in between, GitHub refuses the merge. It never merges during a dry run, a draft PR, or a PR in a repo that is switched off. If GitHub refuses, the reason shows on the Pull requests page and the app tries again after 30 minutes, or sooner when the PR changes. The method (squash, merge commit or rebase) is set per repo, and the branch can be deleted afterwards. Merging needs write access: for a fine-grained token, Contents: write.
 
+### Merging every approved PR
+
+A second, separate merger handles every open PR in a repo, whether you reviewed it or not. It's off by default and set per repo under **Merge approved PRs (all PRs)**. It merges a PR once all of these hold:
+
+- More than half of the PR's reviewers approved. The reviewers are everyone still requested (a requested team counts once) plus everyone whose latest review approves or requests changes. The author never counts. Someone asked to review again counts as not approved yet.
+- Nobody's latest review requests changes.
+- The wait after the latest approval is over (5 minutes by default), and you haven't held the PR on the **Auto-merge** page.
+- GitHub says it can merge: required checks passed, branch rules met, no conflicts.
+
+If the branch is behind its base, it updates the branch first (GitHub's "Update branch"), then merges on a later check once the checks pass again. It never comments, reviews, labels, requests reviewers or deletes branches: its only GitHub writes are the branch update and the merge. Drafts, PRs into excluded base branches (`main` and `dev` by default; an empty list allows any) and dry runs are skipped. It reads at most five PRs per check, and approved PRs waiting on checks every two minutes. A refused update or merge shows on the Auto-merge page and is retried after 30 minutes, or sooner when the PR changes.
+
 ## Safety model
 
 - **Only the repos you list in Settings** are ever reviewed. Keep public repos where strangers open PRs out of that list.
@@ -194,7 +205,7 @@ The app merges only the commit that was approved: if a push lands in between, Gi
 - **Nothing posted can carry a credential.** Every finding, summary, question and note is checked for secret formats (GitHub, Anthropic, OpenAI, AWS, Slack, private keys, JWTs). A secret the PR doesn't add itself is redacted and lowers the confidence to low. Right before posting, the whole review is also checked against the app's own credentials, word for word: the GitHub token, the Claude token and the Codex and Claude login files. A match stops the post and fails the review.
 - **Throwaway checkouts.** Each review gets its own worktree of the PR head in a temp folder, made from the local repo copy, with symlinks disabled. It's deleted afterwards. Your GitHub token is passed to git through the environment and never written into the local copy.
 - **Approves only under strict rules, and requests changes only from a re-check.** Draft mode posts a pending review. Publish mode approves when the rules in [Confidence and approval](#confidence-and-approval) allow it, requests changes when a [re-check](#reviewing-again) finds a blocker or major still open, and posts a comment review otherwise. Text in a PR can't raise the confidence: the hard rules are checked by the app, not the model.
-- **Merges only when you turn it on.** [Auto-merge](#auto-merge) is off for every repo until you switch it on, merges only the commit you approved, and waits for GitHub's own checks and branch rules.
+- **Merges only when you turn it on.** [Auto-merge](#auto-merge) is off for every repo until you switch it on, merges only the commit you approved, and waits for GitHub's own checks and branch rules. [Merging every approved PR](#merging-every-approved-pr) is a separate switch, also off, and never writes anything on a PR except a branch update and the merge.
 - **Local dashboard.** It listens on `127.0.0.1` only, rejects foreign `Host` headers (DNS rebinding), and requires a custom header on every write (CSRF).
 - **Subscription terms.** It drives the official `claude` and `codex` CLIs with your own logins, for your own review queue. Don't share one instance with teammates. Each person should run their own.
 - **Company code.** These reviews send your repos' code to your personal Claude and ChatGPT accounts. Check that your employer allows it, and turn off model training in both accounts.
@@ -290,6 +301,7 @@ The browser caches dashboard files, and the server compresses larger files and J
 
 - **Queue:** live progress of running reviews, queued and waiting work, history, and a box to review any allowlisted PR on demand. The main page has an **Approved, not merged** tab listing the PRs you approved that aren't merged yet and why, such as auto-merge being off for the target branch, the PR branch being behind the base branch, or required checks still running.
   When your approval is on an older commit, the row has a **Re-review** button. Use **Re-review outdated** to queue the eligible PRs together. Each review checks the new commits and approves the latest commit if it passes.
+- **Auto-merge:** every open PR in the repos where "Merge approved PRs (all PRs)" is on: who approved, who asked for changes, who hasn't reviewed yet, and what the merger is doing. Shows approved PRs by default; **All open** and **Merged here** are one click away. Hold, resume or retry any PR.
 - **Pull requests:** every PR with a finished review: your review as it stands on GitHub (approved, changes requested, commented, or a draft not submitted yet), whether it's on the latest commit, other reviewers' change requests, whether the PR is open, merged or closed, and what auto-merge is doing. You can hold or resume auto-merge for any PR. The status comes from GitHub, so a review you submitted or changed by hand shows up too. A PR is checked again only when GitHub's open-PR list shows it changed, which the app fetches anyway. PRs waiting on checks are the exception and are checked once a minute. PRs in a repo you no longer watch are looked up once an hour while they're open.
 - **Job page:** the review from start to end, live while it runs:
   - **Evidence:** the diff (which files were in the prompt, too long to send, or excluded), linked issues, mentioned PRs, guidelines, file history and the prompt size.
@@ -326,6 +338,7 @@ Settings come in two parts.
 | | Approve PRs that have no blockers | On: always with no findings open; with findings, when confidence is at least high |
 | | Resolve your comment threads once approved | On. Resolves your threads after you approve the latest commit |
 | Auto-merge | Merge approved PRs | Off. When enabled, the defaults are squash, a 10-minute wait after approval, keeping the branch, and skipping PRs into `main` and `dev` |
+| Merge approved PRs (all PRs) | Merge every approved PR | Off. When enabled, the defaults are squash, a 5-minute wait after the latest approval, and skipping PRs into `main` and `dev` |
 | Questions | Watch for questions that @mention you | Off |
 | Reviews | Review profile | Standard; select Strict for independent review and required coverage |
 | | After the author pushes new commits | Check the fixes (one run); a full review after a big change or a rebase |

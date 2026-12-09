@@ -186,7 +186,7 @@ describe('keeping reviewed PRs up to date, and merging them', () => {
   let cfg: SettingsStore;
   let jobId: number;
   const open = (over: Partial<OpenPr> = {}) =>
-    new Map([['acme/api', [{ repo: 'acme/api', number: 1, title: 'Fix', url: 'u', author: 'author', draft: false, headSha: HEAD, requestedReviewers: [], updatedAt: 't1', ...over }]]]);
+    new Map([['acme/api', [{ repo: 'acme/api', number: 1, title: 'Fix', url: 'u', author: 'author', draft: false, headSha: HEAD, baseRef: 'main', requestedReviewers: [], updatedAt: 't1', ...over }]]]);
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prr-prs-'));

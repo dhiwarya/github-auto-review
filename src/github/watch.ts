@@ -14,6 +14,7 @@ export interface OpenPr {
   author: string;
   draft: boolean;
   headSha: string;
+  baseRef: string;
   requestedReviewers: string[];
   // Changes when the PR does: a push, a review, a comment, a label.
   updatedAt: string;
@@ -129,7 +130,7 @@ export class RepoWatcher {
         user: { login: string } | null;
         draft?: boolean;
         head: { sha: string };
-        base: { repo: { full_name: string } };
+        base: { ref?: string; repo: { full_name: string } };
         requested_reviewers?: { login: string }[] | null;
         updated_at?: string;
       }>('GET /repos/{owner}/{repo}/pulls', { ...splitRepo(repo), state: 'open' });
@@ -141,6 +142,7 @@ export class RepoWatcher {
         author: p.user?.login ?? 'unknown',
         draft: Boolean(p.draft),
         headSha: p.head.sha,
+        baseRef: p.base.ref ?? '',
         requestedReviewers: (p.requested_reviewers ?? []).map((u) => u.login),
         updatedAt: p.updated_at ?? '',
       }));

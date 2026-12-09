@@ -81,6 +81,19 @@ export const RepoSchema = z.object({
       deleteBranch: z.boolean().default(false),
     })
     .prefault({}),
+  // Merge any open PR in the repo, reviewed by you or not, once more than half of its
+  // reviewers approved and nobody's latest review asks for changes. A branch that is behind
+  // its base is updated first. Never comments, reviews or labels; only updates and merges.
+  mergeAll: z
+    .object({
+      enabled: z.boolean().default(false),
+      method: z.enum(['squash', 'merge', 'rebase']).default('squash'),
+      // Base branches whose PRs are never merged this way. An empty list allows any.
+      excludeBranches: z.array(z.string().trim().min(1)).default(['main', 'dev']),
+      // How long to wait after the latest approval, so there is time to hold it.
+      delayMin: int(0, 1440).default(5),
+    })
+    .prefault({}),
   // Record new issues and conversation comments that mention you, so you can see what was asked.
   answers: z.object({ enabled: z.boolean().default(false) }).prefault({}),
   // A PR carries one of these at a time. "reviewing" stays while your draft is unsubmitted.

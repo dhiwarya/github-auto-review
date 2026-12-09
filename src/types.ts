@@ -435,7 +435,46 @@ export interface PrRow {
   activeJobId: number | null;
 }
 
-export type PrRereviewStatus = 'queued' | 'already_queued' | 'already_reviewed' | 'not_outdated';
+// One open (or recently merged) PR for the Auto-merge page, whoever reviewed it.
+export interface MergeAllRow {
+  repo: string;
+  number: number;
+  title: string;
+  url: string;
+  author: string;
+  baseRef: string;
+  draft: boolean;
+  state: 'open' | 'merged' | 'closed';
+  // Meets the rule: more than half of the reviewers approved, nobody asks for changes.
+  approved: boolean;
+  approvals: string[];
+  objections: string[];
+  // Requested reviewers who haven't approved yet; teams as "team:<slug>".
+  pending: string[];
+  mergeable: string | null;
+  merge: { status: MergeStatus; note: string; at: string | null };
+  hold: boolean;
+  mergedAt: string | null;
+  mergedBy: string | null;
+  mergedByApp: boolean;
+  checkedAt: string;
+}
+
+export interface MergeAllRepo {
+  repo: string;
+  enabled: boolean;
+  watched: boolean;
+  dryRun: boolean;
+  excludeBranches: string[];
+  delayMin: number;
+}
+
+export interface MergeAllPage {
+  repos: MergeAllRepo[];
+  prs: MergeAllRow[];
+}
+
+export type PrRereviewStatus ='queued' | 'already_queued' | 'already_reviewed' | 'not_outdated';
 
 export interface PrRereviewResult {
   repo: string;
