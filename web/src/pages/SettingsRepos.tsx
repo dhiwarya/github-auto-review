@@ -227,6 +227,12 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
           label={<strong>Approve PRs that have no blockers</strong>}
           hint="Only published reviews approve. Never a draft (you decide when you submit it), a draft PR, your own PR, a PR with commits newer than the review, or one where you requested changes. An approval counts toward branch protection, so the PR may become mergeable."
         />
+        <Toggle
+          checked={repo.approval.resolveThreads}
+          onChange={(v) => set((r) => void (r.approval.resolveThreads = v))}
+          label="Resolve your comment threads once approved"
+          hint="When your approval is on the PR's latest commit (from a review here or one you gave on GitHub), the conversations you started, including the reviewer's findings, are marked resolved. Others' threads stay open. Never during a dry run."
+        />
         {repo.approval.enabled && strict && (
           <p className="small muted">A Strict review approves only with high confidence, all required coverage and stages completed, and no open blockers or majors.</p>
         )}

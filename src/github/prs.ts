@@ -154,6 +154,83 @@ export async function compareCommits(gh: GitHub, repo: string, since: string, he
   }
 }
 
+interface ReviewThread {
+  id: string;
+  isResolved: boolean;
+  startedBy: string | null;
+}
+
+interface ReviewThreadPage {
+  nodes: ({
+    id: string;
+    isResolved: boolean;
+    comments: { nodes: ({ author: { login: string } | null } | null)[] | null };
+  } | null)[] | null;
+  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+}
+
+type ReviewThreadsResponse = { repository: { pullRequest: { reviewThreads: ReviewThreadPage } } };
+
+// Octokit can surface a GraphQL rate limit from a successful HTTP response without a
+// top-level status. Give the poller's rate-limit handling a status and the response headers.
+function rethrowReviewThreadError(err: unknown): never {
+  if (err instanceof Error && httpStatus(err) === undefined) {
+    const failure = err as Error & {
+      errors?: { type?: string }[];
+      headers?: Record<string, string>;
+      response?: { headers?: Record<string, string>; data?: { errors?: { type?: string }[] } };
+    };
+    const errors = failure.response?.data?.errors ?? failure.errors;
+    if (errors?.some((error) => error.type === 'RATE_LIMITED')) {
+      throw Object.assign(new Error(err.message, { cause: err }), {
+        status: 429,
+        response: { headers: failure.response?.headers ?? failure.headers },
+      });
+    }
+  }
+  throw err;
+}
+
+export async function listReviewThreads(gh: GitHub, repo: string, number: number): Promise<ReviewThread[]> {
+  const { owner, repo: name } = splitRepo(repo);
+  const threads: ReviewThread[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const res: ReviewThreadsResponse = await gh.octokit.graphql<ReviewThreadsResponse>(
+      `query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+        repository(owner: $owner, name: $name) {
+          pullRequest(number: $number) {
+            reviewThreads(first: 100, after: $cursor) {
+              nodes { id isResolved comments(first: 1) { nodes { author { login } } } }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }
+      }`,
+      { owner, name, number, cursor },
+    ).catch(rethrowReviewThreadError);
+    const { nodes, pageInfo } = res.repository.pullRequest.reviewThreads;
+    for (const node of nodes ?? []) {
+      if (node) threads.push({ id: node.id, isResolved: node.isResolved, startedBy: node.comments.nodes?.[0]?.author?.login ?? null });
+    }
+    if (!pageInfo.hasNextPage) return threads;
+    const next = pageInfo.endCursor;
+    if (!next || seenCursors.has(next)) throw new Error('review thread pagination did not advance');
+    seenCursors.add(next);
+    cursor = next;
+  } while (true);
+}
+
+export async function resolveReviewThread(gh: GitHub, threadId: string): Promise<void> {
+  await gh.octokit.graphql(
+    `mutation($id: ID!) {
+      resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } }
+    }`,
+    { id: threadId },
+  ).catch(rethrowReviewThreadError);
+}
+
 const ISSUE_REF = /(?:^|[\s(,])(?:([\w.-]+\/[\w.-]+))?#(\d+)\b|https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)/g;
 
 // Issues the PR closes (GitHub's own link), plus issues and other PRs mentioned in the

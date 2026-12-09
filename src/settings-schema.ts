@@ -55,6 +55,9 @@ export const RepoSchema = z.object({
     .object({
       enabled: z.boolean().default(true),
       minConfidence: z.enum(['high', 'medium']).default('high'),
+      // Once your approval is on the PR's latest commit, mark the comment threads you
+      // started as resolved. Never during a dry run.
+      resolveThreads: z.boolean().default(true),
     })
     .prefault({}),
   // What a review after new commits does. "fixes": one run that checks whether the earlier

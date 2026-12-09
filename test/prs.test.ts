@@ -22,7 +22,7 @@ const record = (over: Partial<PrRecord> = {}): PrRecord => ({
   repo: 'acme/api', number: 1, title: 'Fix', url: 'u', author: 'author', state: 'open', draft: 0, head_sha: HEAD, head_ref: 'fix', head_repo: 'acme/api',
   base_ref: 'main', my_review: 'APPROVED', my_review_sha: HEAD, my_review_at: minutesAgo(30), my_pending: 0, changes_by: '[]', approved_by: '[]',
   mergeable_state: 'clean', gh_updated_at: 't1', checked_at: new Date().toISOString(), merged_at: null, merged_by: null, hold: 0, merge_note: null,
-  merge_failed_sha: null, merge_failed_at: null, ...over,
+  merge_failed_sha: null, merge_failed_at: null, threads_resolved_sha: null, ...over,
 });
 const on: Parameters<typeof mergePlan>[1] = {
   enabled: true, dryRun: false, merge: { enabled: true, method: 'squash', delayMin: 10, deleteBranch: false, excludeBranches: [] },
@@ -100,10 +100,14 @@ describe('when auto-merge merges', () => {
 });
 
 type Review = { user: { login: string }; state: string; commit_id: string; submitted_at: string };
+const thread = (id: string, startedBy: string | null, isResolved = false) => ({
+  id, isResolved, comments: { nodes: [{ author: startedBy === null ? null : { login: startedBy } }] },
+});
+type FakeThreads = { pages?: ReturnType<typeof thread>[][]; resolveError?: (id: string) => Error | undefined };
 
-// GitHub for one PR: its details, its reviews, and what was merged or deleted.
-function fakeGitHub(pr: Record<string, unknown> = {}, reviews: Review[] = [], mergeFails?: { status: number; message: string }) {
-  const calls = { get: 0, reviews: 0, merged: [] as unknown[], deleted: [] as string[] };
+// GitHub for one PR: its details, its reviews and threads, and what was merged or deleted.
+function fakeGitHub(pr: Record<string, unknown> = {}, reviews: Review[] = [], mergeFails?: { status: number; message: string }, { pages = [[]], resolveError }: FakeThreads = {}) {
+  const calls = { get: 0, reviews: 0, merged: [] as unknown[], deleted: [] as string[], threadPages: [] as (string | null)[], resolved: [] as string[] };
   const data = () => ({
     title: 'Fix', html_url: 'https://github.com/acme/api/pull/1', user: { login: 'author' }, draft: false, state: 'open', merged: false,
     head: { sha: HEAD, ref: 'fix', repo: { full_name: 'acme/api' } }, base: { sha: 'b'.repeat(40), ref: 'main', repo: { full_name: 'acme/api' } },
@@ -113,6 +117,21 @@ function fakeGitHub(pr: Record<string, unknown> = {}, reviews: Review[] = [], me
   const gh = {
     me: 'me',
     octokit: {
+      graphql: async (query: string, variables: { id: string; cursor: string | null }) => {
+        if (query.includes('resolveReviewThread')) {
+          const { id } = variables;
+          calls.resolved.push(id);
+          const error = resolveError?.(id);
+          if (error) throw error;
+          return { resolveReviewThread: { thread: { id, isResolved: true } } };
+        }
+        assert.match(query, /reviewThreads\(first: 100, after: \$cursor\)/);
+        assert.match(query, /comments\(first: 1\)/);
+        const page = Number(variables.cursor ?? 0);
+        calls.threadPages.push(variables.cursor);
+        const hasNextPage = page + 1 < pages.length;
+        return { repository: { pullRequest: { reviewThreads: { nodes: pages[page], pageInfo: { hasNextPage, endCursor: hasNextPage ? String(page + 1) : null } } } } };
+      },
       paginate: async (fn: (p: unknown) => Promise<{ data: unknown[] }>, params: unknown) => (await fn(params)).data,
       rest: {
         pulls: {
@@ -327,6 +346,153 @@ describe('keeping reviewed PRs up to date, and merging them', () => {
     const [row] = tracker.rows();
     assert.equal(row.job.id, jobId);
     assert.equal(row.activeJobId, queued.id);
+  });
+
+  describe('resolving review threads after approval', () => {
+    let repo: string;
+
+    beforeEach(() => {
+      repo = db.job(jobId)!.repo;
+      setRepo(cfg, repo, { merge: { enabled: false } });
+    });
+
+    it('resolves only your unresolved threads across all pages, once per approved commit', async (t) => {
+      setRepo(cfg, repo, { approval: { enabled: false, resolveThreads: false } });
+      const details = { updated_at: 't1' };
+      const { gh, calls } = fakeGitHub(details, [review('me', 'APPROVED')], undefined, { pages: [
+        [thread('mine', 'me'), thread('other', 'other'), thread('resolved', 'me', true)],
+        [thread('mixed-case', 'ME'), thread('deleted-author', null)],
+      ] });
+      const tracker = new PrTracker(gh, cfg, db);
+      await tracker.refresh(open());
+      assert.equal(tracker.record(repo, 1)?.threads_resolved_sha, null);
+      setRepo(cfg, repo, { approval: { enabled: false } });
+
+      let announcements = 0;
+      const onMessage = (message: StreamMessage) => {
+        if (message.type === 'prs') announcements++;
+      };
+      bus.on('message', onMessage);
+      t.after(() => { bus.off('message', onMessage); });
+
+      await tracker.refresh(open());
+      assert.deepEqual(calls.threadPages, [null, '1']);
+      assert.deepEqual(calls.resolved, ['mine', 'mixed-case']);
+      assert.equal(tracker.record(repo, 1)?.threads_resolved_sha, HEAD);
+      assert.ok(db.events(jobId).some((e) => e.message === 'Resolved 2 of your comment threads after the approval'));
+      assert.equal(announcements, 1);
+
+      await tracker.refresh(open());
+      assert.equal(announcements, 1);
+      details.updated_at = 't2';
+      await tracker.refresh(open({ updatedAt: 't2' }));
+      assert.deepEqual(calls.threadPages, [null, '1']);
+      assert.deepEqual(calls.resolved, ['mine', 'mixed-case']);
+      assert.equal(tracker.record(repo, 1)?.threads_resolved_sha, HEAD);
+    });
+
+    for (const [condition, approval, settings] of [
+      ['the approval is on an older commit', review('me', 'APPROVED', OLD), {}],
+      ['your review is a comment', review('me', 'COMMENTED'), {}],
+      ['the repo is a dry run', review('me', 'APPROVED'), { dryRun: true }],
+      ['the repo is switched off', review('me', 'APPROVED'), { enabled: false }],
+      ['thread resolution is switched off', review('me', 'APPROVED'), { approval: { resolveThreads: false } }],
+    ] as const) {
+      it(`skips thread resolution when ${condition}`, async () => {
+        setRepo(cfg, repo, settings);
+        const { gh, calls } = fakeGitHub({}, [approval], undefined, { pages: [[thread('mine', 'me')]] });
+        const tracker = new PrTracker(gh, cfg, db);
+        await tracker.refresh(open());
+        assert.deepEqual(calls.threadPages, []);
+        assert.deepEqual(calls.resolved, []);
+        assert.equal(tracker.record(repo, 1)?.threads_resolved_sha, null);
+      });
+    }
+
+    it('skips a cached approval while the latest PR details are unavailable', async () => {
+      setRepo(cfg, repo, { approval: { resolveThreads: false } });
+      const { gh, calls } = fakeGitHub({}, [review('me', 'APPROVED')]);
+      const tracker = new PrTracker(gh, cfg, db);
+      await tracker.refresh(open());
+      setRepo(cfg, repo, { approval: { resolveThreads: true } });
+      await tracker.refresh(open({ headSha: OLD, updatedAt: 't2' }));
+      assert.deepEqual(calls.threadPages, []);
+      assert.equal(tracker.record(repo, 1)?.threads_resolved_sha, null);
+    });
+
+    it('attempts at most five PRs per cycle and stays quiet when no threads resolve', async (t) => {
+      setRepo(cfg, repo, { approval: { resolveThreads: false } });
+      const { gh, calls } = fakeGitHub({}, [review('me', 'APPROVED')]);
+      const tracker = new PrTracker(gh, cfg, db);
+      const openPrs = open();
+      await tracker.refresh(openPrs);
+      const prs = openPrs.get(repo)!;
+      for (let number = 2; number <= 6; number++) {
+        db.run(`INSERT INTO pull_requests (repo, number, state, head_sha, my_review, my_review_sha, checked_at, gh_updated_at)
+          SELECT repo, ?, state, head_sha, my_review, my_review_sha, checked_at, gh_updated_at FROM pull_requests WHERE repo = ? AND number = 1`, number, repo);
+        prs.push({ ...prs[0], number });
+      }
+      setRepo(cfg, repo, { approval: { resolveThreads: true } });
+
+      let announcements = 0;
+      const onMessage = (message: StreamMessage) => {
+        if (message.type === 'prs') announcements++;
+      };
+      bus.on('message', onMessage);
+      t.after(() => { bus.off('message', onMessage); });
+
+      await tracker.refresh(openPrs);
+      assert.equal(calls.threadPages.length, 5);
+      await tracker.refresh(openPrs);
+      assert.equal(calls.threadPages.length, 6);
+      assert.equal(announcements, 0);
+    });
+
+    it('warns when a mutation fails, continues resolving, and tries again only for a new commit', async () => {
+      const head = { sha: HEAD, ref: 'fix', repo: { full_name: repo } };
+      const details = { head, updated_at: 't1' };
+      const reviews = [review('me', 'APPROVED')];
+      const { gh, calls } = fakeGitHub(details, reviews, undefined, {
+        pages: [[thread('failed', 'me'), thread('mine', 'me')]],
+        resolveError: (id) => id === 'failed' && head.sha === HEAD ? new Error('Permission denied') : undefined,
+      });
+      const tracker = new PrTracker(gh, cfg, db);
+
+      await tracker.refresh(open());
+      assert.deepEqual(calls.resolved, ['failed', 'mine']);
+      assert.equal(tracker.record(repo, 1)?.threads_resolved_sha, HEAD);
+      assert.ok(db.events(jobId).some((e) => e.level === 'warn' && e.message.includes('Permission denied')));
+      await tracker.refresh(open());
+      assert.deepEqual(calls.threadPages, [null]);
+
+      head.sha = OLD;
+      details.updated_at = 't2';
+      reviews.push(review('me', 'APPROVED', OLD));
+      await tracker.refresh(open({ headSha: OLD, updatedAt: 't2' }));
+      assert.deepEqual(calls.threadPages, [null, null]);
+      assert.equal(tracker.record(repo, 1)?.threads_resolved_sha, OLD);
+    });
+
+    it('propagates a rate-limit error and leaves the commit eligible to retry', async () => {
+      const error = Object.assign(new Error('Too many requests'), { status: 429 });
+      const { gh } = fakeGitHub({}, [review('me', 'APPROVED')], undefined, {
+        pages: [[thread('mine', 'me')]], resolveError: () => error,
+      });
+      const tracker = new PrTracker(gh, cfg, db);
+      await assert.rejects(tracker.refresh(open()), (err) => err === error);
+      assert.equal(tracker.record(repo, 1)?.threads_resolved_sha, null);
+      assert.deepEqual(db.events(jobId).filter((e) => e.level === 'warn'), []);
+    });
+
+    it('propagates a GraphQL rate limit as an error the poller can classify', async () => {
+      const error = Object.assign(new Error('GraphQL Rate Limit Exceeded'), { response: { data: { errors: [{ type: 'RATE_LIMITED' }] } } });
+      const { gh } = fakeGitHub({}, [review('me', 'APPROVED')], undefined, {
+        pages: [[thread('mine', 'me')]], resolveError: () => error,
+      });
+      const tracker = new PrTracker(gh, cfg, db);
+      await assert.rejects(tracker.refresh(open()), { status: 429, cause: error });
+      assert.equal(tracker.record(repo, 1)?.threads_resolved_sha, null);
+    });
   });
 
   describe('re-reviewing an outdated approval from the dashboard', () => {

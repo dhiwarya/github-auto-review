@@ -11,6 +11,7 @@ import picomatch from 'picomatch';
 import { bus } from '../bus.ts';
 import { nowIso, type Db } from '../db.ts';
 import { errorText, httpStatus, rateLimited, splitRepo, type GitHub } from '../github/client.ts';
+import { listReviewThreads, resolveReviewThread } from '../github/prs.ts';
 import type { OpenPr } from '../github/watch.ts';
 import type { RepoSettings, SettingsStore } from '../settings.ts';
 import { ACTIVE_STATES, type Job, type MergeStatus, type MyReview, type PrRow } from '../types.ts';
@@ -44,7 +45,10 @@ export interface PrRecord {
   merge_note: string | null;
   merge_failed_sha: string | null;
   merge_failed_at: string | null;
+  threads_resolved_sha: string | null;
 }
+
+type FetchedPr = Omit<PrRecord, 'hold' | 'merge_note' | 'merge_failed_sha' | 'merge_failed_at' | 'threads_resolved_sha'>;
 
 // PRs reviewed in this many days are kept up to date.
 const TRACK_DAYS = 90;
@@ -117,7 +121,7 @@ export function mergePlan(r: PrRecord, s: Pick<RepoSettings, 'enabled' | 'dryRun
 }
 
 // The PR and its reviews as GitHub has them now.
-export async function fetchPr(gh: GitHub, repo: string, number: number): Promise<Omit<PrRecord, 'hold' | 'merge_note' | 'merge_failed_sha' | 'merge_failed_at'>> {
+export async function fetchPr(gh: GitHub, repo: string, number: number): Promise<FetchedPr> {
   const { data: p } = await gh.octokit.rest.pulls.get({ ...splitRepo(repo), pull_number: number });
   const reviews = await gh.octokit.paginate(gh.octokit.rest.pulls.listReviews, { ...splitRepo(repo), pull_number: number, per_page: 100 });
   const me = gh.me.toLowerCase();
@@ -243,14 +247,55 @@ export class PrTracker {
       await this.merge(row);
       changed = true;
     }
-    if (changed) bus.prsChanged();
+    const me = this.gh.me.toLowerCase();
+    let attempted = 0;
+    try {
+      for (const row of this.db.all<PrRecord>(`SELECT * FROM pull_requests WHERE state = 'open' AND my_review = 'APPROVED'
+        AND my_review_sha = head_sha AND threads_resolved_sha IS NOT head_sha`)) {
+        // A changed PR may still be waiting for a refresh. Use only current records.
+        const pr = open.get(row.repo.toLowerCase())?.find((p) => p.number === row.number);
+        if (!pr || pr.headSha !== row.head_sha || pr.updatedAt !== row.gh_updated_at) continue;
+        const settings = this.cfg.forRepo(row.repo);
+        if (!settings.enabled || settings.dryRun || !settings.approval.resolveThreads) continue;
+
+        let resolved = 0;
+        const warn = (err: unknown) => {
+          if (rateLimited(err)) throw err;
+          this.note(row, `Couldn't resolve your comment threads: ${errorText(err)}`, 'warn');
+        };
+        try {
+          const threads = await listReviewThreads(this.gh, row.repo, row.number).catch((err: unknown) => {
+            warn(err);
+            return [];
+          });
+          for (const thread of threads) {
+            if (thread.isResolved || thread.startedBy?.toLowerCase() !== me) continue;
+            try {
+              await resolveReviewThread(this.gh, thread.id);
+              resolved++;
+            } catch (err) {
+              warn(err);
+            }
+          }
+          this.db.run(`UPDATE pull_requests SET threads_resolved_sha = ? WHERE repo = ? AND number = ?`, row.head_sha, row.repo, row.number);
+        } finally {
+          if (resolved > 0) {
+            changed = true;
+            this.note(row, `Resolved ${resolved} of your comment threads after the approval`);
+          }
+        }
+        if (++attempted >= MAX_REFRESH) break;
+      }
+    } finally {
+      if (changed) bus.prsChanged();
+    }
   }
 
   private plan(row: PrRecord) {
     return mergePlan(row, this.cfg.forRepo(row.repo), this.gh.me);
   }
 
-  private save(r: Omit<PrRecord, 'hold' | 'merge_note' | 'merge_failed_sha' | 'merge_failed_at'>): boolean {
+  private save(r: FetchedPr): boolean {
     const cols = Object.keys(r) as (keyof typeof r)[];
     const updatedCols = cols.filter((c) => c !== 'repo' && c !== 'number');
     const updates = updatedCols.map((c) => `${c} = excluded.${c}`).join(', ');

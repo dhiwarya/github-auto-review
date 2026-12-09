@@ -171,6 +171,8 @@ Every review gets a confidence level: how sure it is that nothing blocks the PR.
 
 A published review **approves the PR** when nothing is open, in this review or an earlier one on the PR, whatever its confidence. With findings open, it approves when none is a blocker and the confidence is at least the minimum set in Settings (high by default). A PR that tried to get a credential out of the reviewer is never approved, and Strict reviews keep their own rules. It never approves a draft (you decide when you submit it), a draft PR, your own PR, a PR with commits newer than the review, or one where you requested changes yourself. A change request the app published from a re-check doesn't count as yours: approving replaces it. Otherwise it posts a comment review, and the dashboard says why it didn't approve. An approval counts toward branch protection, so the PR may become mergeable.
 
+**Resolve your comment threads once approved** is on by default for each repo. When your approval is on an open PR's latest commit, the app marks unresolved review threads you started as resolved, including the reviewer's findings. This applies to approvals from the app and approvals you give on GitHub. The app skips dry runs and checks each approved commit once, retrying if GitHub rate-limits the request.
+
 ### Auto-merge
 
 Off by default, and set per repo. When it's on, the app merges a PR once all of these hold:
@@ -322,6 +324,7 @@ Settings come in two parts.
 | Posting to GitHub | Dry run | On |
 | | How reviews are posted | Draft |
 | | Approve PRs that have no blockers | On: always with no findings open; with findings, when confidence is at least high |
+| | Resolve your comment threads once approved | On. Resolves your threads after you approve the latest commit |
 | Auto-merge | Merge approved PRs | Off. When enabled, the defaults are squash, a 10-minute wait after approval, keeping the branch, and skipping PRs into `main` and `dev` |
 | Questions | Watch for questions that @mention you | Off |
 | Reviews | Review profile | Standard; select Strict for independent review and required coverage |
