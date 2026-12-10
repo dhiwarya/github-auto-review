@@ -89,7 +89,7 @@ function Status({ p, onChange, viewer }: { p: MergeAllRow; onChange: () => void;
   };
   if (status === 'merged') return <span className="small">{note}{p.mergedAt ? `, ${timeAgo(p.mergedAt)}` : ''}</span>;
   if (status === 'off') return <span className="muted small">{note || 'Off'}</span>;
-  const text = at && status === 'waiting' ? `Merges at ${clockTime(at)}` : at && status === 'failed' ? `${note}. Retrying at ${clockTime(at)}` : note;
+  const text = at && status === 'waiting' ? `${note}. Rechecks at ${clockTime(at)}` : at && status === 'failed' ? `${note}. Retrying at ${clockTime(at)}` : note;
   const canHold = p.state === 'open' && (status === 'waiting' || status === 'blocked' || status === 'failed' || status === 'none');
   return (
     <div className="automerge">
@@ -139,8 +139,8 @@ export function MergeAllPage({ viewer }: { viewer: boolean }) {
       <section>
         <h2>Auto-merge for every PR</h2>
         <p className="small muted">
-          Merges any open PR, whoever reviewed it, once more than half of its reviewers approved and nobody's latest review asks for changes. A branch that is
-          behind its base is updated first. It never comments, reviews or labels anything on the PR.{!viewer && ' Hold a PR here to stop it.'}
+          Merges once everyone approves, or once more than half approve and the PR stays quiet for the configured time. Changes requested block the merge.
+          PRs you're asked to review or have reviewed go through your own auto-merge.{!viewer && ' Hold a PR here to stop it.'}
         </p>
         {repos.length > 0 && (
           <ul className="small plain-list">

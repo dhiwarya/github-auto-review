@@ -324,12 +324,12 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
         )}
       </Section>
 
-      <Section title="Merge approved PRs (all PRs)" description="Merges any open PR here, not only ones you reviewed. Off by default.">
+      <Section title="Merge approved PRs (all PRs)" description="Off by default.">
         <Toggle
           checked={repo.mergeAll.enabled}
           onChange={(v) => set((r) => void (r.mergeAll.enabled = v))}
           label={<strong>Merge every approved PR</strong>}
-          hint="Merges once more than half of the PR's reviewers approved (everyone requested plus everyone who reviewed; a team counts once; the author never counts) and nobody's latest review asks for changes, and GitHub says it can merge. By default, updates branches that are behind their base. Never comments, reviews or labels. See and hold PRs on the Auto-merge page."
+          hint="Leaves PRs you're asked to review or have reviewed to your own auto-merge, and merges the others when GitHub allows it, nobody asks for changes, and either everyone approves or a majority approves and the PR stays quiet long enough."
         />
         {repo.mergeAll.enabled && (
           <>
@@ -362,6 +362,13 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
             </Field>
             <Field label="Wait after the approval" hint="Time to hold it from the Auto-merge page. Counts from the latest approval." error={err('mergeAll.delayMin')}>
               <NumberInput value={repo.mergeAll.delayMin} min={0} max={1440} suffix="minutes" onChange={(v) => set((r) => void (r.mergeAll.delayMin = v))} />
+            </Field>
+            <Field
+              label="Merge without everyone's approval after"
+              hint="When more than half of the reviewers approved and nobody asked for changes, the rest get this long. Any commit, review or comment starts it again. 0 waits for everyone."
+              error={err('mergeAll.quietHours')}
+            >
+              <NumberInput value={repo.mergeAll.quietHours} min={0} max={720} suffix="hours without activity" onChange={(v) => set((r) => void (r.mergeAll.quietHours = v))} />
             </Field>
             <Toggle
               checked={repo.mergeAll.ignoreFailingChecks}

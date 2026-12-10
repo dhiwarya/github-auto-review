@@ -1,6 +1,6 @@
-// "Merge approved PRs": merges any open PR in a repo, whoever reviewed it, once more than
-// half of its reviewers approved and nobody's latest review asks for changes. By default, a
-// branch behind its base is updated first, then merged on a later check once GitHub allows it.
+// "Merge approved PRs": merges PRs you aren't reviewing once everyone approves, or once
+// a majority approves and the PR has been quiet long enough. An objection blocks the merge.
+// By default, a branch behind its base is updated first, then merged once GitHub allows it.
 //
 // It never writes anything on the PR itself: no comments, reviews, labels or review requests.
 // The only GitHub writes are "update branch" and the merge. What it did is recorded here.
@@ -31,8 +31,10 @@ export interface MergeAllRecord {
   mergeable_state: string | null;
   approvals: string; // JSON string[]
   objections: string; // JSON string[]
-  pending: string; // JSON string[]: requested users who haven't reviewed, and "team:<slug>"
+  pending: string; // JSON string[]: reviewers who haven't approved, and "team:<slug>"
   approved_at: string | null; // the latest counted approval
+  activity_at: string | null;
+  mine: number; // you were requested or reviewed this PR
   gh_updated_at: string | null;
   checked_at: string;
   hold: number;
@@ -47,7 +49,7 @@ export interface MergeAllRecord {
 
 type Fetched = Omit<MergeAllRecord, 'hold' | 'note' | 'failed_sha' | 'failed_at' | 'updated_from_sha' | 'merged_by_app'>;
 
-// GitHub requests are spent on at most this many PRs per check (two requests each).
+// GitHub requests are spent on at most this many PRs per check.
 const MAX_FETCH = 5;
 // Updates and merges per check.
 const MAX_ACT = 5;
@@ -66,10 +68,17 @@ const list = (json: string): string[] => {
     return [];
   }
 };
-const people = (logins: string[]) => logins.map((l) => `@${l}`).join(', ');
+const people = (logins: string[]) => logins.map((l) => l.startsWith('team:') ? `team ${l.slice(5)}` : `@${l}`).join(', ');
+
+interface ReviewUser {
+  login: string;
+  type?: string;
+}
+
+const isBot = (user?: ReviewUser | null) => user?.type === 'Bot' || user?.login.toLowerCase().endsWith('[bot]') === true;
 
 export interface ReviewLike {
-  user?: { login: string } | null;
+  user?: ReviewUser | null;
   state: string;
   submitted_at?: string | null;
 }
@@ -82,38 +91,38 @@ export interface ApprovalSummary {
   approvedAt: string | null;
 }
 
-// The rule: reviewers are everyone still requested (each team counts once) plus everyone
-// whose latest approve / request-changes review stands. The author never counts. Approved
-// when at least one approved, more than half approved, and nobody asks for changes.
+// The page's Approved filter shows PRs with a majority, even if they're still waiting.
 export function isApproved(approvals: number, objections: number, pending: number): boolean {
-  return approvals >= 1 && objections === 0 && approvals * 2 > approvals + objections + pending;
+  return approvals * 2 > approvals + objections + pending;
 }
 
 // `reviews` oldest first, as GitHub lists them.
-export function approvalSummary(reviews: ReviewLike[], requestedUsers: string[], requestedTeams: string[], author: string): ApprovalSummary {
+export function approvalSummary(reviews: ReviewLike[], requestedUsers: ReviewUser[], requestedTeams: string[], author: string): ApprovalSummary {
   const by = author.toLowerCase();
+  const counts = (user: ReviewUser) => user.login.toLowerCase() !== by && !isBot(user);
   const latest = new Map<string, { login: string; state: string; at: string | null }>();
   for (const r of reviews) {
-    const login = r.user?.login;
-    if (!login || login.toLowerCase() === by) continue;
+    if (!r.user || !counts(r.user)) continue;
+    const { login } = r.user;
     const key = login.toLowerCase();
-    if (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED') latest.set(key, { login, state: r.state, at: r.submitted_at ?? null });
-    else if (r.state === 'DISMISSED') latest.delete(key);
+    if (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED' || r.state === 'DISMISSED' || (r.state === 'COMMENTED' && !latest.has(key))) {
+      latest.set(key, { login, state: r.state, at: r.submitted_at ?? null });
+    }
   }
   // Asked to review again: their earlier approval no longer counts until they review again.
-  const requested = new Map(requestedUsers.filter((u) => u.toLowerCase() !== by).map((u) => [u.toLowerCase(), u]));
+  const requested = new Map(requestedUsers.filter(counts).map(({ login }) => [login.toLowerCase(), login]));
   const approvals: string[] = [];
   const objections: string[] = [];
   const pending: string[] = [];
   let approvedAt: string | null = null;
   for (const [key, r] of latest) {
     if (r.state === 'CHANGES_REQUESTED') objections.push(r.login);
-    else if (!requested.has(key)) {
+    else if (r.state === 'APPROVED' && !requested.has(key)) {
       approvals.push(r.login);
       if (r.at && (!approvedAt || Date.parse(r.at) > Date.parse(approvedAt))) approvedAt = r.at;
-    }
+    } else pending.push(requested.get(key) ?? r.login);
   }
-  for (const [key, login] of requested) if (latest.get(key)?.state !== 'CHANGES_REQUESTED') pending.push(login);
+  for (const [key, login] of requested) if (!latest.has(key)) pending.push(login);
   for (const team of requestedTeams) pending.push(`team:${team}`);
   return { approvals, objections, pending, approved: isApproved(approvals.length, objections.length, pending.length), approvedAt };
 }
@@ -121,7 +130,7 @@ export function approvalSummary(reviews: ReviewLike[], requestedUsers: string[],
 export interface MergeAllPlan {
   status: MergeStatus;
   note: string;
-  // When a wait ends: merging after the approval, or retrying after a failure.
+  // When the approval delay, quiet period, or failure cooldown ends.
   at: string | null;
   go: boolean;
   action: 'merge' | 'update' | null;
@@ -135,15 +144,17 @@ function noUpdateBranch(r: MergeAllRecord, patterns: string[]): string | null {
 
 // What the merger does with this PR right now. Pure, so the page can show it and tests can
 // check it; the PR is read fresh from GitHub before anything is done.
-export function mergeAllPlan(r: MergeAllRecord, s: Pick<RepoSettings, 'dryRun' | 'mergeAll'>, now = Date.now()): MergeAllPlan {
+export function mergeAllPlan(r: MergeAllRecord, s: Pick<RepoSettings, 'dryRun' | 'mergeAll'>, now = Date.now(), { reviewing = false } = {}): MergeAllPlan {
   const plan = (status: MergeStatus, note: string, at: string | null = null, action: MergeAllPlan['action'] = null): MergeAllPlan => ({ status, note, at, go: action !== null, action });
   if (r.state === 'merged') return plan('merged', r.merged_by_app ? r.note ?? 'Merged by auto-merge' : r.merged_by ? `Merged by @${r.merged_by}` : 'Merged');
   if (r.state === 'closed') return plan('none', 'Closed without merging');
   if (!s.mergeAll.enabled) return plan('off', '');
   if (s.dryRun) return plan('off', 'Not during a dry run');
   if (branchExcluded(r.base_ref, s.mergeAll.excludeBranches)) return plan('off', `Off for PRs into ${r.base_ref}`);
+  if (r.mine) return plan('off', "You're a reviewer: it merges through your own auto-merge once you approve");
   if (r.hold) return plan('held', 'Held from the dashboard');
   if (r.draft) return plan('none', 'The PR is a draft');
+  if (reviewing) return plan('waiting', 'Auto Reviewer is reviewing it');
   const approvals = list(r.approvals);
   const objections = list(r.objections);
   const pending = list(r.pending);
@@ -151,6 +162,16 @@ export function mergeAllPlan(r: MergeAllRecord, s: Pick<RepoSettings, 'dryRun' |
   if (!isApproved(approvals.length, objections.length, pending.length)) {
     const total = approvals.length + pending.length;
     return plan('none', approvals.length ? `${approvals.length} of ${total} approved` : 'No approvals yet');
+  }
+  if (pending.length) {
+    const waiting = `Waiting for ${people(pending)} to approve`;
+    const { quietHours } = s.mergeAll;
+    const quietUntil = Date.parse(r.activity_at ?? '') + quietHours * 3_600_000;
+    if (!quietHours || !Number.isFinite(quietUntil)) return plan('waiting', waiting);
+    if (now < quietUntil) {
+      const hours = quietHours === 1 ? 'hour' : 'hours';
+      return plan('waiting', `${waiting}, or ${quietHours} ${hours} without activity`, new Date(quietUntil).toISOString());
+    }
   }
   if (r.mergeable_state === 'dirty') return plan('blocked', 'Has merge conflicts');
   if (r.failed_sha === r.head_sha && r.failed_at) {
@@ -178,17 +199,45 @@ export function mergeAllPlan(r: MergeAllRecord, s: Pick<RepoSettings, 'dryRun' |
   return plan('waiting', 'Merging', null, 'merge');
 }
 
-// The PR and its reviewers as GitHub has them now.
-export async function fetchMergeAllPr(gh: GitHub, repo: string, number: number): Promise<Fetched> {
-  const { data: p } = await gh.octokit.rest.pulls.get({ ...splitRepo(repo), pull_number: number });
-  const reviews = await gh.octokit.paginate(gh.octokit.rest.pulls.listReviews, { ...splitRepo(repo), pull_number: number, per_page: 100 });
+function latestTimestamp(timestamps: (string | null | undefined)[]): string | null {
+  let latest: string | null = null;
+  let latestMs = -Infinity;
+  for (const timestamp of timestamps) {
+    const ms = Date.parse(timestamp ?? '');
+    if (timestamp && ms > latestMs) {
+      latest = timestamp;
+      latestMs = ms;
+    }
+  }
+  return latest;
+}
+
+// The PR, its reviewers and their activity as GitHub has them now.
+export async function fetchMergeAllPr(gh: GitHub, repo: string, number: number, previous?: MergeAllRecord): Promise<Fetched> {
+  const repoParams = splitRepo(repo);
+  const pullParams = { ...repoParams, pull_number: number };
+  const { data: p } = await gh.octokit.rest.pulls.get(pullParams);
+  const checkedAt = nowIso();
+  const since = previous?.activity_at ?? p.created_at;
+  const { pulls, issues } = gh.octokit.rest;
+  const [reviews, conversation, threads] = await Promise.all([
+    gh.octokit.paginate(pulls.listReviews, { ...pullParams, per_page: 100 }),
+    gh.octokit.paginate(issues.listComments, { ...repoParams, issue_number: number, since, per_page: 100 }),
+    gh.octokit.paginate(pulls.listReviewComments, { ...pullParams, since, sort: 'created', direction: 'desc', per_page: 100 }),
+  ]);
   const author = p.user?.login ?? 'unknown';
-  const summary = approvalSummary(
-    reviews as ReviewLike[],
-    (p.requested_reviewers ?? []).map((u) => u.login),
-    (p.requested_teams ?? []).map((t) => t.slug),
-    author,
-  );
+  const requested = p.requested_reviewers ?? [];
+  const summary = approvalSummary(reviews, requested, (p.requested_teams ?? []).map((t) => t.slug), author);
+  const me = gh.me.toLowerCase();
+  const mine = requested.some((u) => u.login.toLowerCase() === me) || reviews.some((r) => r.user?.login.toLowerCase() === me);
+  const newHead = previous && previous.head_sha !== p.head.sha && previous.updated_from_sha !== previous.head_sha;
+  const activityAt = latestTimestamp([
+    previous?.activity_at ?? p.updated_at,
+    newHead ? checkedAt : null,
+    ...reviews.filter((r) => !isBot(r.user)).map((r) => r.submitted_at),
+    ...conversation.filter((c) => !isBot(c.user)).map((c) => c.created_at),
+    ...threads.filter((c) => !isBot(c.user)).map((c) => c.created_at),
+  ]);
   return {
     repo: p.base.repo.full_name,
     number,
@@ -205,8 +254,10 @@ export async function fetchMergeAllPr(gh: GitHub, repo: string, number: number):
     objections: JSON.stringify(summary.objections),
     pending: JSON.stringify(summary.pending),
     approved_at: summary.approvedAt,
+    activity_at: activityAt,
+    mine: mine ? 1 : 0,
     gh_updated_at: p.updated_at,
-    checked_at: nowIso(),
+    checked_at: checkedAt,
     merged_at: p.merged_at ?? null,
     merged_by: p.merged_by?.login ?? null,
   };
@@ -248,8 +299,12 @@ export class MergeAll {
     return this.db.get<MergeAllRecord>('SELECT * FROM merge_all_prs WHERE repo = ? AND number = ?', repo, number);
   }
 
+  private isReviewing(r: MergeAllRecord): boolean {
+    return !!this.db.get(`SELECT 1 FROM jobs WHERE repo = ? COLLATE NOCASE AND pr_number = ? AND state IN ('queued', 'running') LIMIT 1`, r.repo, r.number);
+  }
+
   private plan(r: MergeAllRecord, now = Date.now()) {
-    return mergeAllPlan(r, this.cfg.forRepo(r.repo), now);
+    return mergeAllPlan(r, this.cfg.forRepo(r.repo), now, { reviewing: this.isReviewing(r) });
   }
 
   // `open`: each repo checked successfully just now (lower-case name) and its open PRs.
@@ -270,7 +325,7 @@ export class MergeAll {
         listed.add(pr.number);
         if (pr.draft || branchExcluded(pr.baseRef, s.mergeAll.excludeBranches) || recentlyFailed(pr.repo, pr.number)) continue;
         const row = this.record(pr.repo, pr.number);
-        if (!row || row.state !== 'open' || row.gh_updated_at !== pr.updatedAt || row.head_sha !== pr.headSha) {
+        if (!row || row.state !== 'open' || row.activity_at === null || row.gh_updated_at !== pr.updatedAt || row.head_sha !== pr.headSha) {
           due.push(pr);
         } else {
           // Waiting on GitHub, not on the clock: read again now and then to see checks finish.
@@ -287,7 +342,7 @@ export class MergeAll {
     try {
       for (const t of [...due, ...waiting].slice(0, MAX_FETCH)) {
         try {
-          if (this.save(await fetchMergeAllPr(this.gh, t.repo, t.number))) changed = true;
+          if (this.save(await fetchMergeAllPr(this.gh, t.repo, t.number, this.record(t.repo, t.number)))) changed = true;
         } catch (err) {
           if (rateLimited(err)) throw err;
           this.failedAt.set(`${t.repo}#${t.number}`.toLowerCase(), Date.now());
@@ -332,7 +387,7 @@ export class MergeAll {
 
   // Reads the PR fresh, checks again, then updates its branch or merges the commit it checked.
   private async act(stale: MergeAllRecord): Promise<boolean> {
-    this.save(await fetchMergeAllPr(this.gh, stale.repo, stale.number));
+    this.save(await fetchMergeAllPr(this.gh, stale.repo, stale.number, stale));
     const row = this.record(stale.repo, stale.number)!;
     const plan = this.plan(row);
     if (!plan.go) return true;
@@ -341,9 +396,13 @@ export class MergeAll {
     // GitHub says "behind" only when the repo requires up-to-date branches; ask directly.
     let action = plan.action;
     const { noUpdateBranches } = this.cfg.forRepo(row.repo).mergeAll;
-    if (action === 'merge' && !noUpdateBranch(row, noUpdateBranches) && (await behindBy(this.gh, row.repo, row.base_ref, row.head_sha)) > 0) {
-      if (row.updated_from_sha === row.head_sha) return true; // already asked GitHub to update it
-      action = 'update';
+    if (action === 'merge' && !noUpdateBranch(row, noUpdateBranches)) {
+      const behind = await behindBy(this.gh, row.repo, row.base_ref, row.head_sha);
+      if (this.isReviewing(row)) return true;
+      if (behind > 0) {
+        if (row.updated_from_sha === row.head_sha) return true; // already asked GitHub to update it
+        action = 'update';
+      }
     }
 
     if (action === 'update') {

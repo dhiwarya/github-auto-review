@@ -288,6 +288,8 @@ export class Db {
       ['findings', 'late', 'INTEGER NOT NULL DEFAULT 0'],
       ['pull_requests', 'threads_resolved_sha', 'TEXT'],
       ['merge_all_prs', 'head_ref', 'TEXT'],
+      ['merge_all_prs', 'activity_at', 'TEXT'],
+      ['merge_all_prs', 'mine', 'INTEGER NOT NULL DEFAULT 0'],
     ];
     for (const [table, column, type] of added) {
       const cols = this.all<{ name: string }>(`PRAGMA table_info(${table})`).map((c) => c.name);

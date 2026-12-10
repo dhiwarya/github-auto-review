@@ -12,20 +12,25 @@ import { setRepo } from './helpers.ts';
 
 const HEAD = 'a'.repeat(40);
 const NEW = 'd'.repeat(40);
+const CREATED = '2025-01-01T00:00:00.000Z';
+const UPDATED = '2025-01-02T00:00:00.000Z';
+const HOUR = 3_600_000;
 const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000).toISOString();
-const review = (login: string, state: string, minutes = 30) => ({ user: { login }, state, submitted_at: minutesAgo(minutes) });
+const review = (login: string, state: string, minutes = 30, type?: string) => ({ user: { login, type }, state, submitted_at: minutesAgo(minutes) });
+const users = (...logins: string[]) => logins.map((login) => ({ login }));
+const comment = (login: string, created_at: string, type?: string) => ({ user: { login, type }, created_at });
 
 describe('who approved, by the majority rule', () => {
   it('approves when more than half of the reviewers approved', () => {
-    const s = approvalSummary([review('alice', 'APPROVED'), review('bob', 'APPROVED')], ['carol'], [], 'author');
+    const s = approvalSummary([review('alice', 'APPROVED'), review('bob', 'APPROVED')], users('carol'), [], 'author');
     assert.deepEqual(s.approvals, ['alice', 'bob']);
     assert.deepEqual(s.pending, ['carol']);
     assert.equal(s.approved, true);
   });
 
   it('half is not a majority, and a requested team counts as one reviewer', () => {
-    assert.equal(approvalSummary([review('alice', 'APPROVED')], ['bob'], [], 'author').approved, false);
-    const s = approvalSummary([review('alice', 'APPROVED'), review('bob', 'APPROVED')], ['carol'], ['docs'], 'author');
+    assert.equal(approvalSummary([review('alice', 'APPROVED')], users('bob'), [], 'author').approved, false);
+    const s = approvalSummary([review('alice', 'APPROVED'), review('bob', 'APPROVED')], users('carol'), ['docs'], 'author');
     assert.deepEqual(s.pending, ['carol', 'team:docs']);
     assert.equal(s.approved, false, '2 of 4');
   });
@@ -35,13 +40,13 @@ describe('who approved, by the majority rule', () => {
     assert.equal(approvalSummary([], [], [], 'author').approved, false, 'nobody approved');
   });
 
-  it('any standing change request blocks, even against a majority', () => {
+  it('counts a majority separately from standing change requests', () => {
     const s = approvalSummary([review('alice', 'APPROVED'), review('bob', 'APPROVED'), review('carol', 'CHANGES_REQUESTED')], [], [], 'author');
     assert.deepEqual(s.objections, ['carol']);
-    assert.equal(s.approved, false);
+    assert.equal(s.approved, true);
   });
 
-  it('keeps each person\'s latest review; comments change nothing; dismissals clear it', () => {
+  it('keeps an approval after a comment and counts a dismissed reviewer as pending', () => {
     const s = approvalSummary([
       review('alice', 'CHANGES_REQUESTED', 60),
       review('alice', 'APPROVED', 20),
@@ -51,11 +56,12 @@ describe('who approved, by the majority rule', () => {
     ], [], [], 'author');
     assert.deepEqual(s.approvals, ['alice']);
     assert.deepEqual(s.objections, []);
-    assert.equal(s.approved, true);
+    assert.deepEqual(s.pending, ['bob']);
+    assert.equal(s.approved, false);
   });
 
   it('ignores the author, and someone asked to review again is pending', () => {
-    const s = approvalSummary([review('Author', 'APPROVED'), review('alice', 'APPROVED'), review('bob', 'APPROVED')], ['bob', 'author'], [], 'author');
+    const s = approvalSummary([review('Author', 'APPROVED'), review('alice', 'APPROVED'), review('bob', 'APPROVED')], users('bob', 'author'), [], 'author');
     assert.deepEqual(s.approvals, ['alice']);
     assert.deepEqual(s.pending, ['bob']);
     assert.equal(s.approved, false, '1 of 2');
@@ -71,11 +77,11 @@ describe('who approved, by the majority rule', () => {
 const record = (over: Partial<MergeAllRecord> = {}): MergeAllRecord => ({
   repo: 'acme/docs', number: 1, title: 'Docs', url: 'u', author: 'author', state: 'open', draft: 0, head_sha: HEAD, head_ref: 'feature/x', base_ref: 'feature',
   mergeable_state: 'clean', approvals: '["alice"]', objections: '[]', pending: '[]', approved_at: minutesAgo(30), gh_updated_at: 't1',
-  checked_at: new Date().toISOString(), hold: 0, note: null, failed_sha: null, failed_at: null, updated_from_sha: null, merged_at: null,
+  activity_at: minutesAgo(30), mine: 0, checked_at: new Date().toISOString(), hold: 0, note: null, failed_sha: null, failed_at: null, updated_from_sha: null, merged_at: null,
   merged_by: null, merged_by_app: 0, ...over,
 });
 const on: Parameters<typeof mergeAllPlan>[1] = {
-  dryRun: false, mergeAll: { enabled: true, method: 'squash', excludeBranches: ['main', 'dev'], noUpdateBranches: [], delayMin: 5, ignoreFailingChecks: false },
+  dryRun: false, mergeAll: { enabled: true, method: 'squash', excludeBranches: ['main', 'dev'], noUpdateBranches: [], delayMin: 5, quietHours: 48, ignoreFailingChecks: false },
 };
 const plan = (over: Partial<MergeAllRecord> = {}, s = on) => mergeAllPlan(record(over), s);
 
@@ -120,9 +126,19 @@ describe('what the merger does with a PR', () => {
   it('waits for people: holds, drafts, objections and too few approvals', () => {
     assert.equal(plan({ hold: 1 }).status, 'held');
     assert.equal(plan({ draft: 1 }).go, false);
-    assert.deepEqual([plan({ objections: '["bob"]' }).status, plan({ objections: '["bob"]' }).note], ['blocked', '@bob requested changes']);
-    assert.deepEqual([plan({ pending: '["bob"]' }).status, plan({ pending: '["bob"]' }).note], ['none', '1 of 2 approved']);
+    const activity_at = minutesAgo(60 * 72);
+    const objected = plan({ approvals: '["alice","carol"]', objections: '["bob"]', activity_at });
+    assert.deepEqual([objected.status, objected.note], ['blocked', '@bob requested changes']);
+    const half = plan({ pending: '["bob"]', activity_at });
+    assert.deepEqual([half.status, half.note], ['none', '1 of 2 approved']);
     assert.equal(plan({ approvals: '[]' }).note, 'No approvals yet');
+  });
+
+  it('waits for every reviewer when the quiet period is disabled', () => {
+    const settings = { ...on, mergeAll: { ...on.mergeAll, quietHours: 0 } };
+    assert.deepEqual(plan({ approvals: '["alice","bob"]', pending: '["carol"]', activity_at: minutesAgo(60 * 900) }, settings), {
+      status: 'waiting', note: 'Waiting for @carol to approve', at: null, go: false, action: null,
+    });
   });
 
   it('waits for GitHub: conflicts, checks, and an unknown state', () => {
@@ -157,18 +173,23 @@ describe('what the merger does with a PR', () => {
   });
 });
 
+type Comments = Record<number, ReturnType<typeof comment>[]>;
+type FakeGitHubOptions = { behindBy?: number | (() => number); mergeFails?: boolean; conversation?: Comments; threads?: Comments };
+
 // GitHub for some PRs. Every call is recorded, so a test can prove nothing else was written.
-function fakeGitHub(prs: Record<number, Record<string, unknown>>, reviews: Record<number, unknown[]>, { behindBy = 0, mergeFails = false } = {}) {
+function fakeGitHub(prs: Record<number, Record<string, unknown>>, reviews: Record<number, unknown[]>, { behindBy = 0, mergeFails = false, conversation = {}, threads = {} }: FakeGitHubOptions = {}) {
   const calls: { method: string; args: Record<string, unknown> }[] = [];
   const data = (n: number) => ({
     title: `PR ${n}`, html_url: `https://github.com/acme/docs/pull/${n}`, user: { login: 'author' }, draft: false, state: 'open', merged: false,
     head: { sha: HEAD, ref: `b${n}` }, base: { ref: 'feature', repo: { full_name: 'acme/docs' } }, requested_reviewers: [], requested_teams: [],
-    mergeable_state: 'clean', updated_at: 't1', merged_at: null, merged_by: null, ...prs[n],
+    mergeable_state: 'clean', created_at: CREATED, updated_at: UPDATED, merged_at: null, merged_by: null, ...prs[n],
   });
   const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     'pulls.get': (a) => ({ data: data(a.pull_number as number) }),
     'pulls.listReviews': (a) => ({ data: reviews[a.pull_number as number] ?? [] }),
-    'repos.compareCommitsWithBasehead': () => ({ data: { behind_by: behindBy } }),
+    'issues.listComments': (a) => ({ data: conversation[a.issue_number as number] ?? [] }),
+    'pulls.listReviewComments': (a) => ({ data: threads[a.pull_number as number] ?? [] }),
+    'repos.compareCommitsWithBasehead': () => ({ data: { behind_by: typeof behindBy === 'function' ? behindBy() : behindBy } }),
     'pulls.updateBranch': (a) => {
       prs[a.pull_number as number] = { ...prs[a.pull_number as number], head: { sha: NEW, ref: 'b' }, mergeable_state: 'unstable', updated_at: 't2' };
       return { data: {} };
@@ -202,7 +223,7 @@ function fakeGitHub(prs: Record<number, Record<string, unknown>>, reviews: Recor
       },
     },
   } as unknown as GitHub;
-  const writes = () => calls.filter((c) => !['pulls.get', 'pulls.listReviews', 'repos.compareCommitsWithBasehead'].includes(c.method));
+  const writes = () => calls.filter((c) => !['pulls.get', 'pulls.listReviews', 'issues.listComments', 'pulls.listReviewComments', 'repos.compareCommitsWithBasehead'].includes(c.method));
   return { gh, calls, writes };
 }
 
@@ -211,7 +232,7 @@ describe('merging approved PRs in a repo', () => {
   let db: Db;
   let cfg: SettingsStore;
   const pr = (number: number, over: Partial<OpenPr> = {}): OpenPr => ({
-    repo: 'acme/docs', number, title: `PR ${number}`, url: 'u', author: 'author', draft: false, headSha: HEAD, baseRef: 'feature', requestedReviewers: [], updatedAt: 't1', ...over,
+    repo: 'acme/docs', number, title: `PR ${number}`, url: 'u', author: 'author', draft: false, headSha: HEAD, baseRef: 'feature', requestedReviewers: [], updatedAt: UPDATED, ...over,
   });
   const open = (...prs: OpenPr[]) => new Map([['acme/docs', prs]]);
 
@@ -228,7 +249,7 @@ describe('merging approved PRs in a repo', () => {
   });
 
   it('merges the checked commit with the repo\'s method, and writes nothing else to GitHub', async () => {
-    const { gh, writes } = fakeGitHub({ 1: {} }, { 1: [review('alice', 'APPROVED'), review('bob', 'COMMENTED')] });
+    const { gh, writes } = fakeGitHub({ 1: {} }, { 1: [review('alice', 'APPROVED'), review('bob', 'APPROVED')] });
     const merger = new MergeAll(gh, cfg, db);
     await merger.refresh(open(pr(1)));
     assert.deepEqual(writes(), [{ method: 'pulls.merge', args: { owner: 'acme', repo: 'docs', pull_number: 1, sha: HEAD, merge_method: 'rebase' } }]);
@@ -253,12 +274,180 @@ describe('merging approved PRs in a repo', () => {
     assert.equal(merger.page().prs[0].merge.note, 'Merged by auto-merge (rebase, checks failing)');
   });
 
-  it('waits five minutes after the latest approval', async () => {
-    const { gh, writes } = fakeGitHub({ 1: {} }, { 1: [review('alice', 'APPROVED', 2)] });
+  it('merges only after the latest approval delay when everyone approves', async (t) => {
+    const now = Date.parse('2025-02-01T12:00:00Z');
+    t.mock.timers.enable({ apis: ['Date'], now });
+    const { gh, writes } = fakeGitHub({ 1: {} }, { 1: [review('alice', 'APPROVED'), review('bob', 'APPROVED', 2)] });
     const merger = new MergeAll(gh, cfg, db);
     await merger.refresh(open(pr(1)));
     assert.deepEqual(writes(), []);
     assert.equal(merger.page().prs[0].merge.note, 'Merges after the wait');
+    t.mock.timers.setTime(now + 3 * 60_000);
+    await merger.refresh(open(pr(1)));
+    assert.deepEqual(writes().map((c) => c.method), ['pulls.merge']);
+  });
+
+  it('leaves a PR to your own auto-merge after a request or a commented review', async () => {
+    const prs = { 1: { requested_reviewers: users('alice', 'ME'), updated_at: UPDATED } };
+    const reviews: Record<number, unknown[]> = { 1: [] };
+    const { gh, writes } = fakeGitHub(prs, reviews);
+    const merger = new MergeAll(gh, cfg, db);
+    await merger.refresh(open(pr(1)));
+    const note = "You're a reviewer: it merges through your own auto-merge once you approve";
+    assert.equal(merger.page().prs[0].merge.note, note);
+
+    prs[1].requested_reviewers = [];
+    reviews[1] = [review('alice', 'APPROVED'), review('me', 'COMMENTED')];
+    prs[1].updated_at = minutesAgo(1);
+    await merger.refresh(open(pr(1, { updatedAt: prs[1].updated_at })));
+    assert.equal(merger.record('acme/docs', 1)?.mine, 1);
+    assert.deepEqual(merger.page().prs[0].pending, ['me']);
+    assert.equal(merger.page().prs[0].merge.note, note);
+    assert.deepEqual(writes(), []);
+  });
+
+  it('counts a commenter toward the total and waits for a majority to stay quiet', async (t) => {
+    const now = Date.parse('2025-02-01T12:00:00Z');
+    t.mock.timers.enable({ apis: ['Date'], now });
+    const prs: Record<number, Record<string, unknown>> = { 1: {} };
+    const reviews = { 1: [review('alice', 'APPROVED'), review('carol', 'COMMENTED', 10)] };
+    const conversation: Comments = { 1: [] };
+    const { gh, calls, writes } = fakeGitHub(prs, reviews, { conversation });
+    const merger = new MergeAll(gh, cfg, db);
+    await merger.refresh(open(pr(1)));
+    assert.deepEqual(merger.page().prs[0].pending, ['carol']);
+    assert.deepEqual(merger.page().prs[0].merge, { status: 'none', note: '1 of 2 approved', at: null });
+
+    const updatedAt = new Date(now).toISOString();
+    prs[1].updated_at = updatedAt;
+    reviews[1].push(review('bob', 'APPROVED', 0));
+    const openPrs = open(pr(1, { updatedAt }));
+    await merger.refresh(openPrs);
+    const deadline = now + 48 * HOUR;
+    assert.equal(merger.page().prs[0].approved, true);
+    assert.deepEqual(merger.page().prs[0].merge, {
+      status: 'waiting', note: 'Waiting for @carol to approve, or 48 hours without activity', at: new Date(deadline).toISOString(),
+    });
+
+    t.mock.timers.setTime(deadline - 1);
+    await merger.refresh(openPrs);
+    assert.deepEqual(writes(), []);
+    assert.equal(calls.filter((c) => c.method === 'pulls.get').length, 2, 'no periodic read during the quiet wait');
+
+    // The open list hasn't changed, but a fresh read at the deadline finds a new comment.
+    const commentAt = new Date(deadline - 1000).toISOString();
+    conversation[1].push(comment('author', commentAt));
+    t.mock.timers.setTime(deadline);
+    await merger.refresh(openPrs);
+    assert.deepEqual(writes(), []);
+    assert.equal(merger.record('acme/docs', 1)?.activity_at, commentAt);
+
+    t.mock.timers.setTime(Date.parse(commentAt) + 48 * HOUR);
+    await merger.refresh(openPrs);
+    assert.equal(calls.filter((c) => c.method === 'pulls.get').length, 4);
+    assert.deepEqual(writes().map((c) => c.method), ['pulls.merge']);
+  });
+
+  it('advances activity for reviews, both kinds of comments, and a new head', async (t) => {
+    const now = Date.parse('2025-02-01T12:00:00Z');
+    t.mock.timers.enable({ apis: ['Date'], now });
+    const prs: Record<number, Record<string, unknown>> = { 1: {} };
+    const reviews: Record<number, unknown[]> = { 1: [] };
+    const conversation: Comments = { 1: [] };
+    const threads: Comments = { 1: [] };
+    const { gh, calls } = fakeGitHub(prs, reviews, { conversation, threads });
+    const merger = new MergeAll(gh, cfg, db);
+    const activity = () => merger.record('acme/docs', 1)?.activity_at;
+    await merger.refresh(open(pr(1)));
+    assert.equal(activity(), UPDATED);
+    assert.equal(calls.find((c) => c.method === 'issues.listComments')?.args.since, CREATED);
+
+    const reviewAt = new Date(now - 3 * HOUR).toISOString();
+    const conversationAt = new Date(now - 2 * HOUR).toISOString();
+    const threadAt = new Date(now - HOUR).toISOString();
+    reviews[1].push({ user: { login: 'alice' }, state: 'COMMENTED', submitted_at: reviewAt });
+    prs[1].updated_at = reviewAt;
+    await merger.refresh(open(pr(1, { updatedAt: reviewAt })));
+    assert.equal(activity(), reviewAt);
+
+    conversation[1].push(comment('author', conversationAt));
+    prs[1].updated_at = conversationAt;
+    await merger.refresh(open(pr(1, { updatedAt: conversationAt })));
+    assert.equal(activity(), conversationAt);
+    assert.deepEqual(merger.page().prs[0].pending, ['alice']);
+
+    threads[1].push(comment('bob', threadAt));
+    prs[1].updated_at = threadAt;
+    await merger.refresh(open(pr(1, { updatedAt: threadAt })));
+    assert.equal(activity(), threadAt);
+    assert.deepEqual(calls.filter((c) => c.method === 'pulls.listReviewComments').at(-1)?.args, {
+      owner: 'acme', repo: 'docs', pull_number: 1, since: conversationAt, sort: 'created', direction: 'desc', per_page: 100,
+    });
+
+    prs[1].head = { sha: NEW, ref: 'feature/x' };
+    await merger.refresh(open(pr(1, { updatedAt: threadAt, headSha: NEW })));
+    assert.equal(activity(), new Date(now).toISOString());
+  });
+
+  it('ignores bot reviews and comments when counting reviewers and activity', async () => {
+    const human = review('alice', 'COMMENTED', 20);
+    const prs = { 1: { updated_at: UPDATED, requested_reviewers: [...users('checks[bot]'), { login: 'ci', type: 'Bot' }] } };
+    const reviews = { 1: [human] };
+    const conversation: Comments = { 1: [] };
+    const threads: Comments = { 1: [] };
+    const { gh } = fakeGitHub(prs, reviews, { conversation, threads });
+    const merger = new MergeAll(gh, cfg, db);
+    await merger.refresh(open(pr(1)));
+
+    reviews[1].push(review('checks[bot]', 'APPROVED', 10), review('ci', 'CHANGES_REQUESTED', 10, 'Bot'));
+    const updatedAt = minutesAgo(1);
+    conversation[1].push(comment('ci', updatedAt, 'Bot'));
+    threads[1].push(comment('checks[bot]', updatedAt));
+    prs[1].updated_at = updatedAt;
+    await merger.refresh(open(pr(1, { updatedAt })));
+    assert.equal(merger.record('acme/docs', 1)?.activity_at, human.submitted_at);
+    const [row] = merger.page().prs;
+    assert.deepEqual([row.approvals, row.objections, row.pending], [[], [], ['alice']]);
+  });
+
+  it('backfills legacy activity from the PR updated time on its next read', async () => {
+    const { gh, calls } = fakeGitHub({ 1: {} }, {});
+    const merger = new MergeAll(gh, cfg, db);
+    await merger.refresh(open(pr(1)));
+    db.run('UPDATE merge_all_prs SET activity_at = NULL');
+    await merger.refresh(open(pr(1)));
+    assert.equal(merger.record('acme/docs', 1)?.activity_at, UPDATED);
+    assert.deepEqual(calls.filter((c) => c.method === 'issues.listComments').map((c) => c.args.since), [CREATED, CREATED]);
+  });
+
+  it('waits for queued and running Auto Reviewer jobs', async () => {
+    const job = db.insertJob({
+      repo: 'acme/docs', pr_number: 1, pr_title: 'PR 1', pr_url: 'u', author: 'author', head_sha: HEAD, base_sha: NEW,
+      since_sha: null, mode: 'publish', source: 'request', dry_run: 0, state: 'queued', additions: 1, deletions: 0, changed_files: 1,
+    });
+    let restartOnCompare = true;
+    const { gh, writes } = fakeGitHub({ 1: {} }, { 1: [review('alice', 'APPROVED')] }, {
+      behindBy: () => {
+        if (restartOnCompare) db.setState(job.id, 'running');
+        return 0;
+      },
+    });
+    const merger = new MergeAll(gh, cfg, db);
+    for (const state of ['queued', 'running'] as const) {
+      db.setState(job.id, state);
+      await merger.refresh(open(pr(1)));
+      assert.deepEqual(merger.page().prs[0].merge, { status: 'waiting', note: 'Auto Reviewer is reviewing it', at: null });
+      assert.deepEqual(writes(), []);
+    }
+    db.setState(job.id, 'done');
+    await merger.refresh(open(pr(1)));
+    assert.equal(merger.page().prs[0].merge.note, 'Auto Reviewer is reviewing it');
+    assert.deepEqual(writes(), []);
+
+    restartOnCompare = false;
+    db.setState(job.id, 'done');
+    await merger.refresh(open(pr(1)));
+    assert.deepEqual(writes().map((c) => c.method), ['pulls.merge']);
   });
 
   it('updates a branch GitHub calls behind, and merges only on a later check', async () => {
@@ -269,10 +458,12 @@ describe('merging approved PRs in a repo', () => {
     assert.deepEqual(writes().map((c) => c.method), ['pulls.updateBranch']);
     assert.deepEqual(writes()[0].args, { owner: 'acme', repo: 'docs', pull_number: 1, expected_head_sha: HEAD });
     assert.equal(merger.record('acme/docs', 1)!.updated_from_sha, HEAD);
+    const activity = merger.record('acme/docs', 1)!.activity_at;
 
     // The update is a new commit; checks run, then GitHub allows the merge.
     await merger.refresh(open(pr(1, { headSha: NEW, updatedAt: 't2' })));
     assert.equal(writes().length, 1, 'checks are still running');
+    assert.equal(merger.record('acme/docs', 1)!.activity_at, activity, 'the merger’s own update is not activity');
     prs[1] = { ...prs[1], mergeable_state: 'clean' };
     await merger.refresh(open(pr(1, { headSha: NEW, updatedAt: 't3' })));
     assert.deepEqual(writes().map((c) => c.method), ['pulls.updateBranch', 'pulls.merge']);

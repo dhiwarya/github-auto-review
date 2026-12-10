@@ -90,9 +90,9 @@ export const RepoSchema = z.object({
       keepBranches: z.array(z.string().trim().min(1)).default(['main', 'master', 'dev']),
     })
     .prefault({}),
-  // Merge any open PR in the repo, reviewed by you or not, once more than half of its
-  // reviewers approved and nobody's latest review asks for changes. By default, a branch that
-  // is behind its base is updated first. Never comments, reviews or labels; only updates and merges.
+  // Merge open PRs you aren't reviewing once everyone approves, or once a majority
+  // approves and the PR stays quiet long enough. Changes requested always block a merge.
+  // By default, a branch that is behind its base is updated first.
   mergeAll: z
     .object({
       enabled: z.boolean().default(false),
@@ -104,6 +104,8 @@ export const RepoSchema = z.object({
       noUpdateBranches: z.array(z.string().trim().min(1)).default([]),
       // How long to wait after the latest approval, so there is time to hold it.
       delayMin: int(0, 1440).default(5),
+      // Hours without activity before a majority can merge. 0 waits for every reviewer.
+      quietHours: int(0, 720).default(48),
       // Merge while checks GitHub doesn't require are failing or still running.
       // Required checks still block because GitHub refuses those merges.
       ignoreFailingChecks: z.boolean().default(false),

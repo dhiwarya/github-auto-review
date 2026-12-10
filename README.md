@@ -218,10 +218,10 @@ The app merges only the commit that was approved: if a push lands in between, Gi
 
 ### Merging every approved PR
 
-A second, separate merger handles every open PR in a repo, whether you reviewed it or not. It's off by default and set per repo under **Merge approved PRs (all PRs)**. It merges a PR once all of these hold:
+A second merger is available per repo under **Merge approved PRs (all PRs)** and is off by default. If you're requested as a reviewer or have submitted a review, the PR goes through your own auto-merge once you approve. The all-PR merger also waits while Auto Reviewer has a queued or running review for the PR.
 
-- More than half of the PR's reviewers approved. The reviewers are everyone still requested (a requested team counts once) plus everyone whose latest review approves or requests changes. The author never counts. Someone asked to review again counts as not approved yet.
-- Nobody's latest review requests changes.
+- At least one reviewer approved, and either everyone approved or more than half approved and the PR has had no activity for the configured quiet period (48 hours by default). Set **Merge without everyone's approval after** to `0` to always wait for everyone. A new commit, review, or comment restarts the quiet period. Bot reviews and comments and the merger's own branch updates are ignored for that timer.
+- Reviewers include requested users, requested teams (one per team), and everyone who submitted a review. The author and bots are excluded. A reviewer who's been asked again, only commented, or had their review dismissed is still pending. A comment after an approval preserves the approval. Any standing request for changes blocks the merge.
 - The wait after the latest approval is over (5 minutes by default), and you haven't held the PR on the **Auto-merge** page.
 - GitHub says it can merge: required checks passed, branch rules met, no conflicts.
 

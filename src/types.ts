@@ -469,11 +469,11 @@ export interface MergeAllRow {
   baseRef: string;
   draft: boolean;
   state: 'open' | 'merged' | 'closed';
-  // Meets the rule: more than half of the reviewers approved, nobody asks for changes.
+  // More than half of the reviewers approved.
   approved: boolean;
   approvals: string[];
   objections: string[];
-  // Requested reviewers who haven't approved yet; teams as "team:<slug>".
+  // Reviewers who haven't approved yet; teams as "team:<slug>".
   pending: string[];
   mergeable: string | null;
   merge: { status: MergeStatus; note: string; at: string | null };
