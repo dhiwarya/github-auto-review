@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { brotliCompress, constants, gzip } from 'node:zlib';
 import fastifyStatic from '@fastify/static';
-import Fastify from 'fastify';
+import Fastify, { type FastifyRequest } from 'fastify';
 import { bus } from '../bus.ts';
 import { SettingsStore } from '../settings.ts';
 import { RepoSchema } from '../settings-schema.ts';
@@ -16,12 +16,14 @@ import type { GitHub } from '../github/client.ts';
 import { getPr } from '../github/prs.ts';
 import type { Poller } from '../jobs/poller.ts';
 import type { MergeAll } from '../jobs/merge-all.ts';
+import { MergeFirstError, type MergeFirst, type MergeFirstRow } from '../jobs/merge-first.ts';
+import { MergePause } from '../jobs/merge-pause.ts';
 import type { PrTracker } from '../jobs/prs.ts';
 import type { QuestionWatcher } from '../jobs/questions.ts';
 import type { Worker } from '../jobs/worker.ts';
 import type { Router } from '../llm/router.ts';
 import { PostRefused, type ReviewPipeline } from '../review/pipeline.ts';
-import { REVIEW_TYPES, type DashboardIdentity, type HistoryPage, type Job, type JobDetail, type JobState, type LeaderboardKind, type Overview, type PrRereviewResult, type StreamMessage, type ViewerOverview } from '../types.ts';
+import { REVIEW_TYPES, type AutoMergeState, type DashboardIdentity, type HistoryPage, type Job, type JobDetail, type JobState, type LeaderboardKind, type MergeFirstPage, type MergeFirstRequest, type Overview, type PrRereviewResult, type StreamMessage, type ViewerOverview } from '../types.ts';
 import { createAccessVerifier } from './access.ts';
 import { leaderboard } from './leaderboard.ts';
 import { usageSummary } from './usage.ts';
@@ -44,6 +46,7 @@ interface Deps {
   prs: PrTracker;
   questions: QuestionWatcher;
   mergeAll?: MergeAll;
+  mergeFirst?: MergeFirst;
 }
 
 interface ServerOptions {
@@ -60,6 +63,7 @@ const brotliAsync = promisify(brotliCompress);
 const gzipAsync = promisify(gzip);
 const viewerBlockedPath = /^\/api\/(?:(?:settings|context|steps)(?:\/|$)|jobs\/[^/]+\/post(?:\/|$))/;
 const viewerCacheControl = 'private, no-store';
+const mergeFirstPaths = new Set(['/api/merge-first', '/api/merge-first/cancel', '/api/merge-first/order']);
 
 function acceptedCompression(header: string): 'br' | 'gzip' | undefined {
   const accepted = new Map<string, boolean>();
@@ -113,11 +117,54 @@ function viewerOverview({ me, repos, needs_setup, counts, last_poll_at, last_pol
 }
 
 // "https://github.com/owner/repo/pull/12" or "owner/repo#12"
-function parsePrRef(input: string): { repo: string; number: number } | null {
-  const url = /github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/.exec(input);
+function parsePrRef(input: string, strictUrl = false): { repo: string; number: number } | null {
+  const pattern = strictUrl
+    ? /^https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\/?(?:[?#].*)?$/
+    : /github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/;
+  const url = pattern.exec(input.trim());
   if (url) return { repo: url[1], number: Number(url[2]) };
   const short = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(input.trim());
   return short ? { repo: short[1], number: Number(short[2]) } : null;
+}
+
+const isRepoRef = (repo: unknown): repo is string => typeof repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(repo);
+const isPrNumber = (number: unknown): number is number => typeof number === 'number' && Number.isSafeInteger(number) && number > 0;
+
+function mergeFirstRef(body: { repo?: unknown; number?: unknown; pr?: unknown } | undefined, cfg?: SettingsStore) {
+  if (!cfg || body?.pr === undefined) {
+    if (!isRepoRef(body?.repo) || !isPrNumber(body?.number)) return null;
+    return { repo: body.repo, number: body.number };
+  }
+  if (typeof body.pr !== 'string') return null;
+  const full = parsePrRef(body.pr, true);
+  if (full) return isPrNumber(full.number) ? full : null;
+
+  const short = /^([\w.-]+)#(\d+)$/.exec(body.pr.trim());
+  if (!short) return null;
+  const [, name, digits] = short;
+  const number = Number(digits);
+  if (!isPrNumber(number)) return null;
+  const matches = cfg.repos.map((entry) => entry.repo).filter((repo) => isRepoRef(repo)
+    && repo.slice(repo.indexOf('/') + 1).toLowerCase() === name.toLowerCase());
+  if (!matches.length) throw new MergeFirstError(404, `No repo named ${name} in Settings`);
+  if (matches.length > 1) {
+    const names = new Intl.ListFormat('en', { type: 'conjunction' }).format(matches);
+    throw new MergeFirstError(400, `${name} matches ${names}: use owner/repo#123`);
+  }
+  return { repo: matches[0], number };
+}
+
+function mergeFirstEntry(row: MergeFirstRow, by: string, admin: boolean): MergeFirstRequest {
+  return {
+    number: row.number,
+    title: row.title,
+    url: `https://github.com/${row.repo}/pull/${row.number}`,
+    requestedBy: row.requested_by,
+    requestedAt: row.requested_at,
+    expiresAt: row.expires_at,
+    canCancel: admin || row.requested_by === by,
+    position: row.position,
+  };
 }
 
 export async function createServer(deps: Deps, webDist = WEB_DIST, { viewer }: ServerOptions = {}) {
@@ -127,15 +174,17 @@ export async function createServer(deps: Deps, webDist = WEB_DIST, { viewer }: S
   if (viewer) {
     const allowed = new Set(viewer.hosts.map((host) => host.toLowerCase()));
     const verifyAccess = createAccessVerifier(viewer.teamDomain, viewer.aud, viewer.fetchJwks);
+    const mergeFirstPosts = new Map<string, number[]>();
     app.decorateRequest('viewerEmail', null);
     app.addHook('onRequest', async (req, reply) => {
       const hostname = (req.headers.host ?? '').replace(/:\d+$/, '').toLowerCase();
       if (!allowed.has(hostname)) return reply.code(403).send({ error: 'forbidden host' });
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
+      const rawPath = req.url.startsWith('/') ? req.url.split(/[?#]/, 1)[0] : URL.parse(req.url)?.pathname ?? '';
+      const mergeFirstPost = req.method === 'POST' && mergeFirstPaths.has(rawPath) && req.routeOptions.url === rawPath;
+      if (req.method !== 'GET' && req.method !== 'HEAD' && !mergeFirstPost) {
         return reply.header('allow', 'GET, HEAD').code(405).send({ error: 'This dashboard is read-only' });
       }
 
-      const rawPath = req.url.startsWith('/') ? req.url.split(/[?#]/, 1)[0] : URL.parse(req.url)?.pathname ?? '';
       if (viewerBlockedPath.test(req.routeOptions.url ?? '') || viewerBlockedPath.test(decodeURI(rawPath))) {
         return reply.code(404).send({ error: 'not found' });
       }
@@ -145,6 +194,19 @@ export async function createServer(deps: Deps, webDist = WEB_DIST, { viewer }: S
       const email = await verifyAccess(assertion === undefined ? cookie : typeof assertion === 'string' ? assertion : undefined);
       if (!email) return reply.code(403).send({ error: 'Sign in through the dashboard address' });
       req.setDecorator('viewerEmail', email);
+      if (mergeFirstPost) {
+        if (req.headers['x-auto-reviewer'] !== '1') return reply.code(403).send({ error: 'missing header' });
+        const now = Date.now();
+        const cutoff = now - 3600_000;
+        for (const [key, times] of mergeFirstPosts) {
+          if (times.at(-1)! <= cutoff) mergeFirstPosts.delete(key);
+        }
+        const key = email.toLowerCase();
+        const times = (mergeFirstPosts.get(key) ?? []).filter((time) => time > cutoff);
+        if (times.length >= 20) return reply.code(429).send({ error: 'Too many merge-first requests. Try again later.' });
+        times.push(now);
+        mergeFirstPosts.set(key, times);
+      }
     });
   } else {
     const allowed = new Set(['127.0.0.1', 'localhost', '[::1]', ...deps.allowedHosts.map((h) => h.toLowerCase())]);
@@ -229,6 +291,24 @@ export async function createServer(deps: Deps, webDist = WEB_DIST, { viewer }: S
 
   app.get('/api/questions', async () => deps.questions.rows());
 
+  const mergePause = new MergePause(db);
+  const autoMergeState = (): AutoMergeState => {
+    const pause = mergePause.paused();
+    return pause ? { paused: true, ...pause } : { paused: false, by: null, at: null };
+  };
+  app.get('/api/auto-merge', async () => autoMergeState());
+  if (!viewer) {
+    app.post<{ Body: { paused?: unknown } }>('/api/auto-merge', async (req, reply) => {
+      const paused = req.body?.paused;
+      if (typeof paused !== 'boolean') return reply.code(400).send({ error: 'Send paused as a boolean' });
+      const by = `@${gh.me}`;
+      mergePause.set(paused, by);
+      console.log(`[auto-merge] ${paused ? 'paused' : 'continued'} by ${by}`);
+      bus.prsChanged();
+      return autoMergeState();
+    });
+  }
+
   // Every open PR in repos where "Merge approved PRs" is on, and what it merged lately.
   app.get('/api/merge-all', async (_req, reply) => {
     if (!deps.mergeAll) return reply.code(404).send({ error: 'Not available' });
@@ -241,6 +321,82 @@ export async function createServer(deps: Deps, webDist = WEB_DIST, { viewer }: S
     if (typeof repo !== 'string' || typeof number !== 'number' || typeof hold !== 'boolean') return reply.code(400).send({ error: 'Send repo, number and hold' });
     if (!deps.mergeAll?.setHold(repo, number, hold)) return reply.code(404).send({ error: "That PR hasn't been checked on GitHub yet" });
     return { ok: true };
+  });
+
+  const mergeFirstAsker = (req: FastifyRequest) => viewer
+    ? req.getDecorator<string>('viewerEmail')
+    : `@${gh.me}`;
+
+  app.get('/api/merge-first', async (req): Promise<MergeFirstPage> => {
+    const by = mergeFirstAsker(req);
+    return {
+      hours: cfg.schedule.mergeFirstHours,
+      branches: cfg.schedule.mergeQueueBranches,
+      queues: (deps.mergeFirst?.queues() ?? []).map((queue) => ({
+        repo: queue.repo,
+        base: queue.base_ref,
+        orderChangedBy: queue.order_changed_by,
+        orderChangedAt: queue.order_changed_at,
+        items: queue.items.map((row) => mergeFirstEntry(row, by, !viewer)),
+      })),
+      statusError: viewer ? null : deps.mergeFirst?.statusError ?? null,
+    };
+  });
+
+  app.get<{ Querystring: { pr?: unknown } }>('/api/merge-first/preview', async (req, reply) => {
+    try {
+      const ref = mergeFirstRef(req.query, cfg);
+      if (!ref) return reply.code(400).send({ error: 'Use a PR link, owner/repo#123, or repo#123' });
+      if (!deps.mergeFirst) return reply.code(404).send({ error: 'Not available' });
+      const pr = await deps.mergeFirst.openPr(ref.repo, ref.number);
+      return { base: pr.baseRef, number: pr.number };
+    } catch (err) {
+      if (err instanceof MergeFirstError) return reply.code(err.statusCode).send({ error: err.message });
+      throw err;
+    }
+  });
+
+  app.post<{ Body: { repo?: unknown; number?: unknown; pr?: unknown } }>('/api/merge-first', async (req, reply) => {
+    try {
+      const ref = mergeFirstRef(req.body, cfg);
+      if (!ref) return reply.code(400).send({ error: 'Use a PR link, owner/repo#123, or repo#123' });
+      if (!deps.mergeFirst) return reply.code(404).send({ error: 'Not available' });
+      const by = mergeFirstAsker(req);
+      const first = await deps.mergeFirst.request({ ...ref, by });
+      return { repo: first.repo, base: first.base_ref, ...mergeFirstEntry(first, by, !viewer) };
+    } catch (err) {
+      if (err instanceof MergeFirstError) return reply.code(err.statusCode).send({ error: err.message });
+      throw err;
+    }
+  });
+
+  app.post<{ Body: { repo?: unknown; number?: unknown; base?: unknown } }>('/api/merge-first/cancel', async (req, reply) => {
+    const ref = mergeFirstRef(req.body);
+    const base = req.body?.base;
+    if (!ref || (base !== undefined && typeof base !== 'string')) return reply.code(400).send({ error: 'Send repo and number' });
+    if (!deps.mergeFirst) return reply.code(404).send({ error: 'Not available' });
+    try {
+      await deps.mergeFirst.cancel({ ...ref, base, by: mergeFirstAsker(req), admin: !viewer });
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof MergeFirstError) return reply.code(err.statusCode).send({ error: err.message });
+      throw err;
+    }
+  });
+
+  app.post<{ Body: { repo?: unknown; base?: unknown; numbers?: unknown } }>('/api/merge-first/order', async (req, reply) => {
+    const { repo, base, numbers } = req.body ?? {};
+    if (!isRepoRef(repo) || typeof base !== 'string' || !base || !Array.isArray(numbers) || !numbers.every(isPrNumber)) {
+      return reply.code(400).send({ error: 'Send repo, base and an array of PR numbers' });
+    }
+    if (!deps.mergeFirst) return reply.code(404).send({ error: 'Not available' });
+    try {
+      await deps.mergeFirst.reorder({ repo, base, numbers, by: mergeFirstAsker(req) });
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof MergeFirstError) return reply.code(err.statusCode).send({ error: err.message });
+      throw err;
+    }
   });
 
   // Hold or resume auto-merge for one PR. Resuming also retries a failed merge.
@@ -351,8 +507,10 @@ export async function createServer(deps: Deps, webDist = WEB_DIST, { viewer }: S
   app.get('/api/settings', async () => ({ settings: cfg.all, defaults: SettingsStore.defaults(), newRepo: RepoSchema.parse({ repo: 'owner/repo' }) }));
 
   app.put<{ Body: unknown }>('/api/settings', async (req, reply) => {
+    const previousBranches = cfg.schedule.mergeQueueBranches;
     const result = cfg.update(req.body);
     if (!result.ok) return reply.code(400).send({ error: 'Some settings need fixing', issues: result.issues });
+    if (JSON.stringify(previousBranches) !== JSON.stringify(cfg.schedule.mergeQueueBranches)) bus.prsChanged();
     console.log('[settings] saved');
     deps.context.prune(cfg.contextSets.map((c) => c.id));
     return { settings: result.settings };

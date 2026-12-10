@@ -4,10 +4,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Db } from '../src/db.ts';
+import { MergeFirst } from '../src/jobs/merge-first.ts';
 import { createAccessVerifier } from '../src/server/access.ts';
 import { createServer } from '../src/server/app.ts';
 import { viewerConfig } from '../src/server/viewer-config.ts';
 import { SettingsStore } from '../src/settings.ts';
+import { setRepo } from './helpers.ts';
 
 const teamDomain = 'myteam.cloudflareaccess.com';
 const issuer = `https://${teamDomain}`;
@@ -178,4 +180,171 @@ test('viewer and admin enforce their own request rules', async (t) => {
   assert.equal((await admin.inject({ method: 'POST', url: '/api/poll', headers: { host: 'localhost' } })).statusCode, 403);
   assert.equal((await admin.inject({ method: 'POST', url: '/api/poll', headers: { host: 'localhost', 'x-auto-reviewer': '1' } })).statusCode, 200);
   assert.equal(polls, 1);
+
+  const url = '/api/auto-merge';
+  const adminHeaders = { host: 'localhost', 'x-auto-reviewer': '1' };
+  const running = { paused: false, by: null, at: null };
+  assert.deepEqual((await admin.inject({ url, headers: adminHeaders })).json(), running);
+  assert.equal((await admin.inject({ method: 'POST', url, headers: { host: 'localhost' }, payload: { paused: true } })).statusCode, 403);
+  for (const payload of [{}, { paused: 'true' }, { paused: null }]) {
+    assert.equal((await admin.inject({ method: 'POST', url, headers: adminHeaders, payload })).statusCode, 400);
+  }
+  const paused = await admin.inject({ method: 'POST', url, headers: adminHeaders, payload: { paused: true } });
+  assert.equal(paused.statusCode, 200);
+  const state = paused.json();
+  assert.deepEqual(state, { paused: true, by: '@reviewer', at: new Date(state.at).toISOString() });
+  assert.deepEqual((await admin.inject({ url, headers: adminHeaders })).json(), state);
+  assert.deepEqual((await viewer.inject({ url, headers })).json(), state);
+  const viewerWrite = await viewer.inject({ method: 'POST', url, headers: { ...headers, 'x-auto-reviewer': '1' }, payload: { paused: false } });
+  assert.equal(viewerWrite.statusCode, 405);
+  assert.deepEqual((await viewer.inject({ url, headers })).json(), state);
+  const continued = await admin.inject({ method: 'POST', url, headers: adminHeaders, payload: { paused: false } });
+  assert.equal(continued.statusCode, 200);
+  assert.deepEqual(continued.json(), running);
+  assert.deepEqual((await viewer.inject({ url, headers })).json(), running);
+});
+
+test('merge queue writes share a signed viewer limit and record who reordered', async (t) => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const dir = fs.mkdtempSync('.viewer-merge-first-test-');
+  const db = new Db(dir);
+  const cfg = new SettingsStore(db);
+  setRepo(cfg, 'acme/api');
+  setRepo(cfg, 'acm?/api');
+  setRepo(cfg, 'other/*');
+  const gh = {
+    me: 'owner',
+    octokit: {
+      paginate: async (fn: (params: unknown) => Promise<{ data: unknown[] }>, params: unknown) => (await fn(params)).data,
+      rest: {
+        pulls: {
+          get: async ({ pull_number }: { pull_number: number }) => {
+            if (pull_number === 4) throw Object.assign(new Error('Not found'), { status: 404 });
+            return { data: {
+              title: 'Fix', state: pull_number === 3 ? 'closed' : 'open', head: { sha: 'a'.repeat(40) },
+              base: { ref: pull_number === 5 ? 'release' : 'dev', repo: { full_name: 'Acme/API' } },
+            } };
+          },
+          list: async () => ({ data: [] }),
+        },
+        repos: { createCommitStatus: async () => { throw Object.assign(new Error('Forbidden'), { status: 403 }); } },
+      },
+    },
+  } as unknown as Parameters<typeof createServer>[0]['gh'];
+  const mergeFirst = new MergeFirst(gh, cfg, db);
+  const deps = { cfg, db, gh, mergeFirst, allowedHosts: [] } as unknown as Parameters<typeof createServer>[0];
+  const host = 'reviewer.example.com';
+  const webDist = path.resolve(dir, 'dist');
+  const viewer = await createServer(deps, webDist, { viewer: { hosts: [host], teamDomain, aud, fetchJwks } });
+  const admin = await createServer(deps, webDist);
+  t.after(async () => {
+    await Promise.all([viewer.close(), admin.close()]);
+    db.sql.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const request = '/api/merge-first';
+  const cancel = '/api/merge-first/cancel';
+  const order = '/api/merge-first/order';
+  const ref = { repo: 'acme/api', number: 1 };
+  const reordered = { repo: 'acme/api', base: 'dev', numbers: [2, 1] };
+  const headers = { host, 'cf-access-jwt-assertion': jwt(), 'x-auto-reviewer': '1' };
+  const other = { ...headers, 'cf-access-jwt-assertion': jwt({ email: 'alice@example.com' }) };
+  const post = (url: string, payload: object, useHeaders = headers) => viewer.inject({ method: 'POST', url, headers: useHeaders, payload });
+  for (const url of [request, cancel, order]) {
+    const missingHeader = await post(url, ref, { ...headers, 'x-auto-reviewer': '' });
+    assert.equal(missingHeader.statusCode, 403);
+    const noToken = await post(url, ref, { ...headers, 'cf-access-jwt-assertion': '' });
+    assert.equal(noToken.statusCode, 403);
+    assert.deepEqual(noToken.json(), { error: 'Sign in through the dashboard address' });
+  }
+  for (const url of ['/api/merge-all/hold', '/api/merge-first/other', '/api/merge-first/cancel/', '/api/poll']) {
+    assert.equal((await post(url, ref)).statusCode, 405);
+  }
+  const preview = (pr: string) => `/api/merge-first/preview?pr=${encodeURIComponent(pr)}`;
+  assert.equal((await viewer.inject({ url: preview('API#1'), headers: { host } })).statusCode, 403);
+  for (const pr of ['https://github.com/acme/api/pull/1', 'acme/api#1', ' API#1 ']) {
+    const result = await viewer.inject({ url: preview(pr), headers });
+    assert.equal(result.statusCode, 200, pr);
+    assert.deepEqual(result.json(), { base: 'dev', number: 1 });
+  }
+
+  const made = await post(request, { pr: 'https://github.com/acme/api/pull/1', requestedBy: 'eve@example.com' });
+  assert.equal(made.statusCode, 200);
+  assert.deepEqual(made.json(), {
+    repo: 'acme/api', base: 'dev', number: 1, title: 'Fix', url: 'https://github.com/acme/api/pull/1',
+    requestedBy: email, requestedAt: new Date(now).toISOString(), expiresAt: new Date(now + 24 * 3600_000).toISOString(),
+    canCancel: true, position: 1,
+  });
+  assert.equal(db.get<{ requested_by: string }>('SELECT requested_by FROM merge_first')?.requested_by, email);
+  const { repo, base, ...first } = made.json();
+  const listing = await viewer.inject({ url: request, headers: other });
+  assert.deepEqual(listing.json(), {
+    hours: 24,
+    branches: ['main', 'dev'],
+    queues: [{ repo, base, orderChangedBy: null, orderChangedAt: null, items: [{ ...first, canCancel: false }] }],
+    statusError: null,
+  });
+  assert.ok((await admin.inject({ url: request, headers: { host: 'localhost' } })).json().statusError);
+  const wrongAsker = await post(cancel, ref, other);
+  assert.equal(wrongAsker.statusCode, 403);
+  assert.deepEqual(wrongAsker.json(), { error: `Only ${email} or the dashboard owner can cancel this` });
+  const second = await post(request, { pr: 'acme/api#2' }, other);
+  assert.equal(second.statusCode, 200);
+  assert.equal(second.json().position, 2);
+  const conflict = await post(request, ref, other);
+  assert.equal(conflict.statusCode, 409);
+  assert.deepEqual(conflict.json(), { error: '#1 is already in the merge queue for dev' });
+  const stale = await post(order, { ...reordered, numbers: [1, 4] }, other);
+  assert.equal(stale.statusCode, 409);
+  assert.deepEqual(stale.json(), { error: 'The merge queue changed. Reload and try again.' });
+  assert.equal((await post(order, reordered, other)).statusCode, 200);
+  const ordered = (await viewer.inject({ url: request, headers: other })).json().queues[0];
+  assert.deepEqual(ordered.items.map((item: { number: number; position: number }) => [item.number, item.position]), [[2, 1], [1, 2]]);
+  assert.equal(ordered.orderChangedBy, 'alice@example.com');
+  assert.equal(ordered.orderChangedAt, new Date(now).toISOString());
+  assert.equal((await post(cancel, ref)).statusCode, 200);
+  assert.equal((await post(cancel, ref)).statusCode, 404);
+  assert.equal((await post(cancel, { ...ref, number: 2 }, other)).statusCode, 200);
+  for (const payload of [{ ...ref, number: 3 }, { ...ref, number: 4 }, { ...ref, repo: 'acme/other' }]) {
+    assert.equal((await post(request, payload)).statusCode, 404);
+  }
+  assert.equal((await post(request, { pr: 'acme/api#0' })).statusCode, 400);
+  assert.equal((await post(request, { pr: 'https://notgithub.com/acme/api/pull/1' })).statusCode, 400);
+
+  const adminHeaders = { host: 'localhost', 'x-auto-reviewer': '1' };
+  const adminRequest = await admin.inject({ method: 'POST', url: request, headers: adminHeaders, payload: { pr: 'API#1' } });
+  assert.equal(adminRequest.statusCode, 200);
+  assert.equal(adminRequest.json().repo, 'acme/api');
+  assert.equal(adminRequest.json().requestedBy, '@owner');
+  const adminOrder = await admin.inject({ method: 'POST', url: order, headers: adminHeaders, payload: { ...reordered, numbers: [1] } });
+  assert.equal(adminOrder.statusCode, 200);
+  assert.equal((await admin.inject({ url: request, headers: adminHeaders })).json().queues[0].orderChangedBy, '@owner');
+  assert.equal((await post(cancel, ref)).statusCode, 403);
+  assert.equal((await admin.inject({ method: 'POST', url: cancel, headers: adminHeaders, payload: ref })).statusCode, 200);
+
+  const rateHeaders = { ...headers, 'cf-access-jwt-assertion': jwt({ email: 'bob@example.com' }) };
+  const paths = [request, cancel, order];
+  for (let i = 0; i < 20; i++) assert.equal((await post(paths[i % paths.length], {}, rateHeaders)).statusCode, 400);
+  for (const url of paths) assert.equal((await post(url, ref, rateHeaders)).statusCode, 429);
+  assert.equal((await post(request, ref, other)).statusCode, 200);
+  t.mock.timers.setTime(now + 3600_000);
+  rateHeaders['cf-access-jwt-assertion'] = jwt({ email: 'bob@example.com' });
+  assert.equal((await post(cancel, ref, rateHeaders)).statusCode, 403);
+
+  setRepo(cfg, 'other/api');
+  for (const [pr, code, error] of [
+    ['docs#1', 404, 'No repo named docs in Settings'],
+    ['api#1', 400, 'api matches acme/api and other/api: use owner/repo#123'],
+    ['acme/api#5', 400, 'Only PRs into main or dev can be queued'],
+  ] as const) {
+    const lookedUp = await viewer.inject({ url: preview(pr), headers: rateHeaders });
+    assert.equal(lookedUp.statusCode, code, pr);
+    assert.deepEqual(lookedUp.json(), { error });
+    const added = await admin.inject({ method: 'POST', url: request, headers: adminHeaders, payload: { pr } });
+    assert.equal(added.statusCode, code, pr);
+    assert.deepEqual(added.json(), { error });
+  }
+  assert.ok(cfg.update({ ...cfg.all, schedule: { ...cfg.schedule, mergeQueueBranches: ['dev', 'release'] } }).ok);
+  assert.deepEqual((await viewer.inject({ url: request, headers: rateHeaders })).json().branches, ['dev', 'release']);
 });

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import type { MyReview, PrRow } from '../../../src/types.ts';
+import { AUTO_MERGE_PAUSED_NOTE, type MyReview, type PrRow } from '../../../src/types.ts';
 import { getJson, postJson, useLiveReload, useStream, useTick } from '../api.ts';
+import { AutoMergePause } from './AutoMergePause.tsx';
 import { Segmented } from './SettingsControls.tsx';
 import { clockTime, Pager, scrollToSection, SeverityCounts, timeAgo } from '../ui.tsx';
 
@@ -95,12 +96,13 @@ export function AutoMerge({ p, onChange, viewer }: { p: PrRow; onChange: () => v
   };
   if (status === 'off') return <span className="muted small">{note || 'Off'}</span>;
   if (status === 'merged') return <span className="small">{note}</span>;
-  const text = at && status === 'waiting' ? `Merges at ${clockTime(at)}` : at && status === 'failed' ? `${note}. Retrying at ${clockTime(at)}` : note;
+  const text = at && status === 'waiting' ? note === 'Merges after the wait' ? `Merges at ${clockTime(at)}` : `${note}. Rechecks at ${clockTime(at)}`
+    : at && status === 'failed' ? `${note}. Retrying at ${clockTime(at)}` : note;
   const canHold = p.state === 'open' && (status === 'waiting' || status === 'blocked' || status === 'failed');
   return (
     <div className="automerge" onClick={(e) => e.stopPropagation()}>
       {text && <span className={`small ${status === 'failed' ? 'error' : status === 'waiting' ? '' : 'muted'}`}>{text}</span>}
-      {!viewer && status === 'held' && (
+      {!viewer && status === 'held' && note !== AUTO_MERGE_PAUSED_NOTE && (
         <button className="btn btn-ghost btn-small" disabled={busy} onClick={() => toggle(false)}>
           Resume
         </button>
@@ -143,6 +145,7 @@ export function PrsPage({ viewer }: { viewer: boolean }) {
 
   return (
     <div className="stack">
+      <AutoMergePause viewer={viewer} />
       <section className="stats">
         {(
           [

@@ -9,6 +9,7 @@ import type { Worker } from './worker.ts';
 import type { OutcomeSync } from './sync.ts';
 import type { PrTracker } from './prs.ts';
 import type { MergeAll } from './merge-all.ts';
+import type { MergeFirst } from './merge-first.ts';
 import type { QuestionWatcher } from './questions.ts';
 
 // Polling stops when fewer than this many requests are left in the hourly budget, so
@@ -38,6 +39,7 @@ export class Poller {
   private readonly questions?: QuestionWatcher;
   // Merges any approved PR in repos where "Merge approved PRs" is on.
   private readonly mergeAll?: MergeAll;
+  private readonly mergeFirst?: MergeFirst;
   private timer: NodeJS.Timeout | null = null;
   private stopped = false;
   private polling = false;
@@ -46,7 +48,7 @@ export class Poller {
   private strikes = 0; // consecutive "slow down" answers without a retry time
   private lastSyncAt = 0;
 
-  constructor(gh: GitHub, cfg: SettingsStore, db: Db, worker: Worker, sync: OutcomeSync, watcher?: RepoWatcher, prs?: PrTracker, questions?: QuestionWatcher, mergeAll?: MergeAll) {
+  constructor(gh: GitHub, cfg: SettingsStore, db: Db, worker: Worker, sync: OutcomeSync, watcher?: RepoWatcher, prs?: PrTracker, questions?: QuestionWatcher, mergeAll?: MergeAll, mergeFirst?: MergeFirst) {
     this.gh = gh;
     this.cfg = cfg;
     this.db = db;
@@ -56,6 +58,7 @@ export class Poller {
     this.prs = prs ?? null;
     this.questions = questions;
     this.mergeAll = mergeAll;
+    this.mergeFirst = mergeFirst;
   }
 
   start() {
@@ -99,8 +102,9 @@ export class Poller {
     this.polling = true;
     this.watcher.startCycle();
     try {
-      // Nothing to do until you add repos in Settings, so don't spend GitHub requests.
+      // With no enabled repos, only finish cleanup from previous merge-first requests.
       if (this.cfg.needsSetup) {
+        await this.mergeFirst?.refresh(new Map());
         this.db.setKv('last_poll_error', null);
         return;
       }
@@ -117,6 +121,7 @@ export class Poller {
       const requestedKeys = new Set<string>();
       const polled = new Set<string>();
       const openByRepo = new Map<string, OpenPr[]>();
+      const checkedSince = nowIso();
       const polledRepos: string[] = []; // as GitHub spells them, for the question watcher
       for (const repo of await this.watcher.watchedRepos()) {
         let prs: OpenPr[];
@@ -161,6 +166,7 @@ export class Poller {
       // Reviewed PRs: their status on GitHub, and auto-merge.
       if (this.prs) await this.prs.refresh(openByRepo);
       if (this.mergeAll) await this.mergeAll.refresh(openByRepo);
+      await this.mergeFirst?.refresh(openByRepo, checkedSince);
       if (this.questions) await this.questions.check(polledRepos, this.watcher);
 
       // Checking what you did with submitted drafts doesn't need to be as quick.

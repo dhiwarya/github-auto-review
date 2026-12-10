@@ -107,6 +107,12 @@ export function AppSettingsTab({ draft, edit, errorFor, overview }: { draft: Set
 
       <Section title="Schedule">
         <div className="grid two">
+          <Field label="How long a 'merge first' lasts" hint="A PR marked to merge first holds the others into its branch until it merges, it's cancelled, or this time passes." error={errorFor('schedule.mergeFirstHours')}>
+            <NumberInput value={draft.schedule.mergeFirstHours} min={1} max={168} suffix="hours" onChange={(v) => edit((d) => void (d.schedule.mergeFirstHours = v))} />
+          </Field>
+          <Field label="Branches with a merge queue" hint="Only PRs into these branches can be queued. Each gets its own table on the Auto-merge page." error={errorFor('schedule.mergeQueueBranches')}>
+            <ListInput value={draft.schedule.mergeQueueBranches} onChange={(v) => edit((d) => void (d.schedule.mergeQueueBranches = v))} rows={2} />
+          </Field>
           <Field label="Check GitHub every" hint="One request per watched repo, free when nothing changed. Many repos stretch the cycle to at most one request a second." error={errorFor('schedule.pollIntervalSec')}>
             <NumberInput value={draft.schedule.pollIntervalSec} min={5} max={3600} suffix="seconds" onChange={(v) => edit((d) => void (d.schedule.pollIntervalSec = v))} />
           </Field>

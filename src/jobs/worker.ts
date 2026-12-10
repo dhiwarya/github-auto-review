@@ -69,10 +69,16 @@ export class Worker {
     if (this.stopping) return;
     if (this.running.size >= this.cfg.schedule.concurrency) return;
     if (this.pausedReason()) return;
+    const now = nowIso();
     const job = this.db.get<Job>(
-      `SELECT * FROM jobs WHERE state IN ('queued', 'waiting') AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-       ORDER BY created_at LIMIT 1`,
-      nowIso(),
+      `SELECT j.* FROM jobs j
+       LEFT JOIN (
+         SELECT repo, number, MIN(position) AS position FROM merge_first
+         WHERE ended_at IS NULL AND expires_at > ? GROUP BY repo, number
+       ) q ON q.repo = LOWER(j.repo) AND q.number = j.pr_number
+       WHERE j.state IN ('queued', 'waiting') AND (j.next_attempt_at IS NULL OR j.next_attempt_at <= ?)
+       ORDER BY j.first DESC, q.position IS NULL, q.position, j.created_at LIMIT 1`,
+      now, now,
     );
     if (job) void this.execute(job);
   }

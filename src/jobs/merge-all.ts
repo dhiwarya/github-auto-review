@@ -14,7 +14,9 @@ import { nowIso, type Db } from '../db.ts';
 import { errorText, httpStatus, rateLimited, splitRepo, type GitHub } from '../github/client.ts';
 import type { OpenPr } from '../github/watch.ts';
 import type { RepoSettings, SettingsStore } from '../settings.ts';
-import type { MergeAllPage, MergeAllRow, MergeStatus } from '../types.ts';
+import { AUTO_MERGE_PAUSED_NOTE, type MergeAllPage, type MergeAllRow, type MergeStatus } from '../types.ts';
+import { mergeQueueHold, type MergeFirst, type MergeQueueEntry } from './merge-first.ts';
+import { MergePause } from './merge-pause.ts';
 import { branchExcluded } from './prs.ts';
 
 export interface MergeAllRecord {
@@ -144,16 +146,24 @@ function noUpdateBranch(r: MergeAllRecord, patterns: string[]): string | null {
 
 // What the merger does with this PR right now. Pure, so the page can show it and tests can
 // check it; the PR is read fresh from GitHub before anything is done.
-export function mergeAllPlan(r: MergeAllRecord, s: Pick<RepoSettings, 'dryRun' | 'mergeAll'>, now = Date.now(), { reviewing = false } = {}): MergeAllPlan {
+export function mergeAllPlan(
+  r: MergeAllRecord,
+  s: Pick<RepoSettings, 'dryRun' | 'mergeAll'>,
+  now = Date.now(),
+  { paused = false, reviewing = false, queue = [] }: { paused?: boolean; reviewing?: boolean; queue?: readonly MergeQueueEntry[] } = {},
+): MergeAllPlan {
   const plan = (status: MergeStatus, note: string, at: string | null = null, action: MergeAllPlan['action'] = null): MergeAllPlan => ({ status, note, at, go: action !== null, action });
   if (r.state === 'merged') return plan('merged', r.merged_by_app ? r.note ?? 'Merged by auto-merge' : r.merged_by ? `Merged by @${r.merged_by}` : 'Merged');
   if (r.state === 'closed') return plan('none', 'Closed without merging');
+  if (paused) return plan('held', AUTO_MERGE_PAUSED_NOTE);
   if (!s.mergeAll.enabled) return plan('off', '');
   if (s.dryRun) return plan('off', 'Not during a dry run');
   if (branchExcluded(r.base_ref, s.mergeAll.excludeBranches)) return plan('off', `Off for PRs into ${r.base_ref}`);
   if (r.mine) return plan('off', "You're a reviewer: it merges through your own auto-merge once you approve");
   if (r.hold) return plan('held', 'Held from the dashboard');
   if (r.draft) return plan('none', 'The PR is a draft');
+  const hold = mergeQueueHold(queue, r.number, r.base_ref);
+  if (hold) return plan('waiting', hold.note, hold.at);
   if (reviewing) return plan('waiting', 'Auto Reviewer is reviewing it');
   const approvals = list(r.approvals);
   const objections = list(r.objections);
@@ -287,12 +297,16 @@ export class MergeAll {
   private readonly gh: GitHub;
   private readonly cfg: SettingsStore;
   private readonly db: Db;
+  private readonly mergeFirst?: MergeFirst;
+  private readonly mergePause: MergePause;
   private readonly failedAt = new Map<string, number>();
 
-  constructor(gh: GitHub, cfg: SettingsStore, db: Db) {
+  constructor(gh: GitHub, cfg: SettingsStore, db: Db, mergeFirst?: MergeFirst) {
     this.gh = gh;
     this.cfg = cfg;
     this.db = db;
+    this.mergeFirst = mergeFirst;
+    this.mergePause = new MergePause(db);
   }
 
   record(repo: string, number: number): MergeAllRecord | undefined {
@@ -304,7 +318,11 @@ export class MergeAll {
   }
 
   private plan(r: MergeAllRecord, now = Date.now()) {
-    return mergeAllPlan(r, this.cfg.forRepo(r.repo), now, { reviewing: this.isReviewing(r) });
+    return mergeAllPlan(r, this.cfg.forRepo(r.repo), now, {
+      paused: !!this.mergePause.paused(),
+      reviewing: this.isReviewing(r),
+      queue: this.mergeFirst?.active(r.repo, r.base_ref, new Date(now).toISOString()),
+    });
   }
 
   // `open`: each repo checked successfully just now (lower-case name) and its open PRs.
@@ -398,7 +416,7 @@ export class MergeAll {
     const { noUpdateBranches } = this.cfg.forRepo(row.repo).mergeAll;
     if (action === 'merge' && !noUpdateBranch(row, noUpdateBranches)) {
       const behind = await behindBy(this.gh, row.repo, row.base_ref, row.head_sha);
-      if (this.isReviewing(row)) return true;
+      if (!this.plan(row).go) return true;
       if (behind > 0) {
         if (row.updated_from_sha === row.head_sha) return true; // already asked GitHub to update it
         action = 'update';
@@ -406,6 +424,7 @@ export class MergeAll {
     }
 
     if (action === 'update') {
+      if (this.mergePause.paused()) return true;
       try {
         await this.gh.octokit.rest.pulls.updateBranch({ owner, repo, pull_number: row.number, expected_head_sha: row.head_sha });
       } catch (err) {
@@ -423,6 +442,7 @@ export class MergeAll {
     }
 
     const method = this.cfg.forRepo(row.repo).mergeAll.method;
+    if (this.mergePause.paused()) return true;
     try {
       await this.gh.octokit.rest.pulls.merge({ owner, repo, pull_number: row.number, sha: row.head_sha, merge_method: method });
     } catch (err) {

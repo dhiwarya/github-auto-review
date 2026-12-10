@@ -7,6 +7,8 @@ import { bus } from '../src/bus.ts';
 import { Db } from '../src/db.ts';
 import type { GitHub } from '../src/github/client.ts';
 import type { OpenPr } from '../src/github/watch.ts';
+import { MergeFirst } from '../src/jobs/merge-first.ts';
+import { MergePause } from '../src/jobs/merge-pause.ts';
 import { Poller } from '../src/jobs/poller.ts';
 import { branchExcluded, fetchPr, mergePlan, PrTracker, type PrRecord } from '../src/jobs/prs.ts';
 import { SettingsStore } from '../src/settings.ts';
@@ -30,6 +32,34 @@ const on: Parameters<typeof mergePlan>[1] = {
 const plan = (over: Partial<PrRecord> = {}, s = on) => mergePlan(record(over), s, 'me');
 
 describe('when auto-merge merges', () => {
+  it('holds open PRs during the global pause and preserves closed and merged plans', () => {
+    const now = Date.now();
+    const paused = { paused: true };
+    assert.deepEqual(mergePlan(record({ hold: 1 }), on, 'me', now, paused), {
+      status: 'held', note: 'Auto-merge is paused', at: null, go: false,
+    });
+    for (const state of ['merged', 'closed'] as const) {
+      const ended = record({ state });
+      assert.deepEqual(mergePlan(ended, on, 'me', now, paused), mergePlan(ended, on, 'me', now));
+    }
+    assert.equal(mergePlan(record(), on, 'me', now, { paused: false }).go, true);
+  });
+
+  it('orders the head, second PR, and unqueued PRs while leaving the head eligible', () => {
+    const now = Date.now();
+    const head = { number: 2, expires_at: new Date(now + 7200_000).toISOString() };
+    const second = { number: 3, expires_at: new Date(now + 3600_000).toISOString() };
+    const queue = [head, second];
+    assert.deepEqual(mergePlan(record({ number: second.number }), on, 'me', now, { queue }), {
+      status: 'waiting', note: 'Waiting for #2 to merge first into main (2nd in line)', at: head.expires_at, go: false,
+    });
+    assert.deepEqual(mergePlan(record(), on, 'me', now, { queue }), {
+      status: 'waiting', note: 'Waiting for #2, #3 to merge first into main', at: second.expires_at, go: false,
+    });
+    assert.deepEqual(mergePlan(record({ number: head.number }), on, 'me', now, { queue }), mergePlan(record({ number: head.number }), on, 'me', now));
+    assert.equal(mergePlan(record(), on, 'me', now).go, true);
+  });
+
   it('merges an approved, mergeable PR once the wait is over', () => {
     assert.deepEqual(plan(), { status: 'waiting', note: 'Merging', at: null, go: true });
     const waiting = plan({ my_review_at: minutesAgo(3) });
@@ -170,6 +200,7 @@ function fakeGitHub(pr: Record<string, unknown> = {}, reviews: Review[] = [], me
           },
         },
         repos: {
+          createCommitStatus: async () => { throw Object.assign(new Error('Forbidden'), { status: 403 }); },
           get: async (args: unknown) => {
             calls.branchChecks.push({ method: 'repos.get', args });
             return { data: { default_branch: defaultBranch } };
@@ -243,6 +274,41 @@ describe('keeping reviewed PRs up to date, and merging them', () => {
 
   it('defaults the branch keep list to main, master and dev', () => {
     assert.deepEqual(cfg.forRepo('acme/api').merge.keepBranches, ['main', 'master', 'dev']);
+  });
+
+  it('skips the merge if paused during the fresh read and allows it after continuing', async (t) => {
+    const { gh, calls } = fakeGitHub({}, [review('me', 'APPROVED')]);
+    const pause = new MergePause(db);
+    const get = gh.octokit.rest.pulls.get;
+    t.mock.method(gh.octokit.rest.pulls, 'get', async (...args: Parameters<typeof get>) => {
+      const response = await get(...args);
+      if (calls.get === 2) pause.set(true, '@owner');
+      return response;
+    });
+    const tracker = new PrTracker(gh, cfg, db);
+    await tracker.refresh(open());
+    assert.equal(calls.get, 2);
+    assert.deepEqual(calls.merged, []);
+    assert.deepEqual(tracker.rows()[0].merge, { status: 'held', note: 'Auto-merge is paused', at: null });
+    pause.set(false, '@owner');
+    await tracker.refresh(open());
+    assert.equal(calls.merged.length, 1);
+  });
+
+  it('holds a reviewed PR when GitHub refuses merge-order status writes', async () => {
+    const { gh, calls } = fakeGitHub({}, [review('me', 'APPROVED')]);
+    const mergeFirst = new MergeFirst(gh, cfg, db);
+    const first = await mergeFirst.request({ repo: 'acme/api', number: 2, by: 'alice@example.com' });
+    const tracker = new PrTracker(gh, cfg, db, mergeFirst);
+    await tracker.refresh(open());
+    assert.ok(mergeFirst.statusError);
+    assert.deepEqual(calls.merged, []);
+    assert.deepEqual(tracker.rows()[0].merge, {
+      status: 'waiting', note: 'Waiting for #2 to merge first into main', at: first.expires_at,
+    });
+    await mergeFirst.cancel({ repo: 'acme/api', number: 2, by: 'alice@example.com', admin: false });
+    await tracker.refresh(open());
+    assert.equal(calls.merged.length, 1);
   });
 
   it('merges the approved commit with the repo\'s method, then deletes the branch', async () => {

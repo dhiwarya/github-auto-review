@@ -14,7 +14,9 @@ import { errorText, httpStatus, rateLimited, splitRepo, type GitHub } from '../g
 import { listReviewThreads, resolveReviewThread } from '../github/prs.ts';
 import type { OpenPr } from '../github/watch.ts';
 import type { RepoSettings, SettingsStore } from '../settings.ts';
-import { ACTIVE_STATES, type Job, type MergeStatus, type MyReview, type PrRow } from '../types.ts';
+import { ACTIVE_STATES, AUTO_MERGE_PAUSED_NOTE, type Job, type MergeStatus, type MyReview, type PrRow } from '../types.ts';
+import { mergeQueueHold, type MergeFirst, type MergeQueueEntry } from './merge-first.ts';
+import { MergePause } from './merge-pause.ts';
 
 export interface PrRecord {
   repo: string;
@@ -84,18 +86,27 @@ export function branchExcluded(base: string, patterns: string[]): boolean {
 
 // What auto-merge does with this PR right now. Pure, so it can be shown on the dashboard
 // and tested; the PR is read fresh from GitHub before an actual merge.
-export function mergePlan(r: PrRecord, s: Pick<RepoSettings, 'enabled' | 'dryRun' | 'merge'>, me: string, now = Date.now()): MergePlan {
+export function mergePlan(
+  r: PrRecord,
+  s: Pick<RepoSettings, 'enabled' | 'dryRun' | 'merge'>,
+  me: string,
+  now = Date.now(),
+  { paused = false, queue = [] }: { paused?: boolean; queue?: readonly MergeQueueEntry[] } = {},
+): MergePlan {
   const plan = (status: MergeStatus, note: string, at: string | null = null, go = false): MergePlan => ({ status, note, at, go });
   if (r.state === 'merged') {
     const byApp = r.merge_note?.startsWith('Merged by auto-merge');
     return plan('merged', byApp ? r.merge_note! : r.merged_by ? `Merged by @${r.merged_by}` : 'Merged');
   }
   if (r.state === 'closed') return plan('none', 'Closed without merging');
+  if (paused) return plan('held', AUTO_MERGE_PAUSED_NOTE);
   if (!s.merge.enabled) return plan('off', '');
   if (!s.enabled) return plan('off', 'Reviews are switched off for this repo');
   if (s.dryRun) return plan('off', 'Not during a dry run');
   if (branchExcluded(r.base_ref, s.merge.excludeBranches)) return plan('off', `Auto-merge is off for PRs into ${r.base_ref}`);
   if (r.hold) return plan('held', 'Held from the dashboard');
+  const hold = mergeQueueHold(queue, r.number, r.base_ref);
+  if (hold) return plan('waiting', hold.note, hold.at);
   if (r.my_review === 'CHANGES_REQUESTED') return plan('none', '');
   if (r.my_review !== 'APPROVED') return plan('none', 'Needs your approval');
   if (r.my_review_sha !== r.head_sha) return plan('blocked', 'New commits since your approval');
@@ -185,13 +196,17 @@ export class PrTracker {
   private readonly gh: GitHub;
   private readonly cfg: SettingsStore;
   private readonly db: Db;
+  private readonly mergeFirst?: MergeFirst;
+  private readonly mergePause: MergePause;
   // When looking up a PR last failed (no access, deleted), so it isn't retried every check.
   private readonly failedAt = new Map<string, number>();
 
-  constructor(gh: GitHub, cfg: SettingsStore, db: Db) {
+  constructor(gh: GitHub, cfg: SettingsStore, db: Db, mergeFirst?: MergeFirst) {
     this.gh = gh;
     this.cfg = cfg;
     this.db = db;
+    this.mergeFirst = mergeFirst;
+    this.mergePause = new MergePause(db);
   }
 
   record(repo: string, number: number): PrRecord | undefined {
@@ -295,7 +310,11 @@ export class PrTracker {
   }
 
   private plan(row: PrRecord) {
-    return mergePlan(row, this.cfg.forRepo(row.repo), this.gh.me);
+    const now = Date.now();
+    return mergePlan(row, this.cfg.forRepo(row.repo), this.gh.me, now, {
+      paused: !!this.mergePause.paused(),
+      queue: this.mergeFirst?.active(row.repo, row.base_ref, new Date(now).toISOString()),
+    });
   }
 
   private save(r: FetchedPr): boolean {

@@ -210,6 +210,70 @@ h4 {
   color: var(--muted);
 }
 
+/* Merge queue */
+
+.merge-queue-branch {
+  margin-top: 16px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.merge-queue-branch h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.merge-queue-items {
+  width: 100%;
+  margin-top: 8px;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+}
+.merge-queue-gutter { width: 1.5rem; }
+.merge-queue-actions-column { width: 10rem; }
+.merge-queue-items td,
+.merge-queue-repo {
+  padding: 6px 4px;
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+.merge-queue-repo {
+  padding-top: 12px;
+  text-align: start;
+  color: var(--muted);
+}
+.merge-queue-item > td {
+  border-top: 1px solid var(--line);
+}
+.merge-queue-item[data-drop='before'] > td { box-shadow: inset 0 2px var(--text); }
+.merge-queue-item[data-drop='after'] > td { box-shadow: inset 0 -2px var(--text); }
+.merge-queue-item[draggable='true'] .merge-queue-handle { cursor: grab; }
+.merge-queue-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.merge-queue-confirmation { overflow-wrap: anywhere; }
+.merge-queue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.merge-queue-badge {
+  display: inline-block;
+  margin-inline-start: 6px;
+  padding: 0 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  white-space: nowrap;
+}
+@media (max-width: 560px) {
+  .merge-queue-actions-column { width: 6rem; }
+  .merge-queue-actions .btn { min-width: 36px; min-height: 36px; }
+}
+
 /* Status: a dot and a word. Something that needs you is inverted. */
 
 .pill {

@@ -201,6 +201,8 @@ A published review **approves the PR** when nothing is open, in this review or a
 
 ### Auto-merge
 
+The owner can pause both mergers and their automatic branch updates from the **Auto-merge** page. The pause survives restarts until the owner selects **Continue auto-merge**, and reviews and merge-first checks keep running throughout.
+
 Off by default, and set per repo. When it's on, the app merges a PR once all of these hold:
 
 - Your standing review approves the PR's latest commit. That's an approval the app published, or a draft you submitted as an approval yourself.
@@ -230,6 +232,16 @@ Turn on this merger's **Merge even if checks fail** option (off by default) to m
 By default, if the branch is behind its base, it updates the branch first (GitHub's "Update branch"), then merges on a later check once the merge conditions are met. It never comments, reviews, labels, requests reviewers or deletes branches: its only GitHub writes are the branch update and the merge. Drafts, PRs into excluded base branches (`main` and `dev` by default; an empty list allows any) and dry runs are skipped. It reads at most five PRs per check, and approved PRs waiting on checks every two minutes. A refused update or merge shows on the Auto-merge page and is retried after 30 minutes, or sooner when the PR changes.
 
 Add branch names or patterns such as `dev` or `unit/*` to **Never update branches for PRs into or from** to skip automatic updates when either branch matches. The PR merges without an update when GitHub allows it and otherwise waits for its author.
+
+### Merge first
+
+On the **Auto-merge** page, the dashboard owner and signed-in teammates can add open PRs using a GitHub PR link, `acme/docs#500`, or `docs#500`. A short name must match one exact repo entry in Settings, ignoring case. Drag a row or use the move buttons to change the order.
+
+**Branches with a merge queue** in Settings defaults to `main` and `dev`. The Auto-merge page shows a table for each configured branch in Settings order, with independent queues for each repo. Removing a branch stops new additions and lets its current entries leave normally. Both auto-mergers let the first PR follow its usual merge rules and hold automatic merges and branch updates for other PRs into that branch in the same repo. Reviews for queued PRs get priority in merge queue order.
+
+The first PR gets a successful `merge-order` check. Later PRs get a pending check with their position or the PRs they're waiting for. A fine-grained GitHub token needs **Commit statuses: Read and write** for these checks. The app's merge hold works even if GitHub refuses the status writes.
+
+A PR leaves the queue when it merges or closes, when the teammate who added it or the owner removes it, or when its time expires. The default is 24 hours per PR, configurable in Settings. Reordering keeps each PR's original expiry. Once the branch queue is empty, the app sets its remaining pending checks to success.
 
 ## Safety model
 
@@ -331,7 +343,7 @@ Codex runs each command in a read-only, offline sandbox, which needs Linux names
 
 ### Share a view-only dashboard
 
-The optional viewer lets teammates follow the review queue and see PR status and review results after signing in to Cloudflare Access. It verifies the Access token on each request and accepts only read requests. Docker keeps the viewer port on the Compose network. The admin dashboard stays on loopback and can still be reached through Tailscale Serve if you set that up.
+The optional viewer lets teammates follow the review queue and see PR status and review results after signing in to Cloudflare Access. It verifies the Access token on each request and grants write access to add PRs to a [Merge queue](#merge-first), reorder the queue, and remove PRs they added. Docker keeps the viewer port on the Compose network. The admin dashboard stays on loopback and can still be reached through Tailscale Serve if you set that up.
 
 1. In `.env`, set `VIEWER_PORT` to an unused port different from `PORT` and `VIEWER_HOSTS` to the public hostname, for example `reviewer.example.com`. For more than one hostname, use a comma-separated list.
 2. In Cloudflare, create a tunnel and put its connector token in `TUNNEL_TOKEN` in `.env.tunnel`. Keep the token out of `.env` so it stays out of the app container where the review agents run. Add a public hostname to the tunnel with `http://auto-reviewer:<VIEWER_PORT>` as its origin, substituting the port you chose. Keep the public hostname as the origin request's Host header.

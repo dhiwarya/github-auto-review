@@ -27,6 +27,8 @@ describe('SettingsStore', () => {
   it('starts safe: no repos, nothing reviewed, and a new repo starts as a dry run', () => {
     const cfg = new SettingsStore(db);
     assert.equal(cfg.needsSetup, true);
+    assert.equal(cfg.schedule.mergeFirstHours, 24);
+    assert.deepEqual(cfg.schedule.mergeQueueBranches, ['main', 'dev']);
     assert.equal(cfg.isRepoAllowed('any/repo'), false);
     assert.equal(cfg.forRepo('any/repo').enabled, false, 'a repo that is not listed is off');
     const added = setRepo(cfg, 'acme/api');
@@ -36,6 +38,19 @@ describe('SettingsStore', () => {
     assert.equal(added.profile, 'standard');
     assert.deepEqual(added.decisions, []);
     assert.deepEqual(added.reviews, ['code', 'security', 'consistency']);
+  });
+
+  it('trims merge queue branch names and validates the list', () => {
+    const cfg = new SettingsStore(db);
+    const setBranches = (mergeQueueBranches: unknown) => cfg.update({ ...cfg.all, schedule: { ...cfg.schedule, mergeQueueBranches } });
+    assert.ok(setBranches([' release/stable ', ' dev']).ok);
+    assert.deepEqual(new SettingsStore(db).schedule.mergeQueueBranches, ['release/stable', 'dev']);
+    for (const invalid of [[], ['dev', ' '], [123], Array.from({ length: 11 }, (_, i) => `branch-${i}`)]) {
+      const result = setBranches(invalid);
+      assert.equal(result.ok, false);
+      if (!result.ok) assert.ok(result.issues.some((issue) => issue.path.startsWith('schedule.mergeQueueBranches')));
+    }
+    assert.ok(setBranches(Array.from({ length: 10 }, (_, i) => `branch-${i}`)).ok);
   });
 
   it('saves team decision paths and only accepts relative paths with segment wildcards', () => {

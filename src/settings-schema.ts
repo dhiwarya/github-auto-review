@@ -213,6 +213,10 @@ const appShape = {
       pollIntervalSec: int(5, 3600).default(5),
       // How often to check which comments you kept in submitted drafts.
       syncIntervalSec: int(30, 3600).default(60),
+      // How long a request can hold other PRs into the same branch.
+      mergeFirstHours: int(1, 168).default(24),
+      // Base branches that accept new merge queue entries, in dashboard order.
+      mergeQueueBranches: z.array(z.string().trim().min(1)).min(1).max(10).default(['main', 'dev']),
       maxReviewsPerHour: int(1, 100).default(6),
       concurrency: int(1, 4).default(1),
       // Optional daily window (local time) where no reviews start, to keep your quota for yourself.

@@ -7,6 +7,8 @@ import { Db } from '../src/db.ts';
 import type { GitHub } from '../src/github/client.ts';
 import type { OpenPr } from '../src/github/watch.ts';
 import { approvalSummary, MergeAll, mergeAllPlan, type MergeAllRecord } from '../src/jobs/merge-all.ts';
+import { MergeFirst } from '../src/jobs/merge-first.ts';
+import { MergePause } from '../src/jobs/merge-pause.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { setRepo } from './helpers.ts';
 
@@ -86,6 +88,35 @@ const on: Parameters<typeof mergeAllPlan>[1] = {
 const plan = (over: Partial<MergeAllRecord> = {}, s = on) => mergeAllPlan(record(over), s);
 
 describe('what the merger does with a PR', () => {
+  it('holds open PRs during the global pause and preserves closed and merged plans', () => {
+    const now = Date.now();
+    const paused = { paused: true };
+    assert.deepEqual(mergeAllPlan(record({ base_ref: 'main', mergeable_state: 'behind' }), on, now, paused), {
+      status: 'held', note: 'Auto-merge is paused', at: null, go: false, action: null,
+    });
+    for (const state of ['merged', 'closed'] as const) {
+      const ended = record({ state });
+      assert.deepEqual(mergeAllPlan(ended, on, now, paused), mergeAllPlan(ended, on, now));
+    }
+    assert.equal(mergeAllPlan(record({ mergeable_state: 'behind' }), on, now, { paused: false }).action, 'update');
+    assert.equal(mergeAllPlan(record(), on, now, { paused: false }).action, 'merge');
+  });
+
+  it('orders the head, second PR, and unqueued PRs before considering merges or branch updates', () => {
+    const now = Date.now();
+    const head = { number: 2, expires_at: new Date(now + 2 * HOUR).toISOString() };
+    const second = { number: 3, expires_at: new Date(now + HOUR).toISOString() };
+    const queue = [head, second];
+    assert.deepEqual(mergeAllPlan(record({ number: second.number, mergeable_state: 'behind' }), on, now, { queue }), {
+      status: 'waiting', note: 'Waiting for #2 to merge first into feature (2nd in line)', at: head.expires_at, go: false, action: null,
+    });
+    assert.deepEqual(mergeAllPlan(record({ mergeable_state: 'behind' }), on, now, { queue }), {
+      status: 'waiting', note: 'Waiting for #2, #3 to merge first into feature', at: second.expires_at, go: false, action: null,
+    });
+    assert.deepEqual(mergeAllPlan(record({ number: head.number }), on, now, { queue }), mergeAllPlan(record({ number: head.number }), on, now));
+    assert.equal(mergeAllPlan(record({ mergeable_state: 'behind' }), on, now).action, 'update');
+  });
+
   it('merges an approved, mergeable PR once the wait is over', () => {
     assert.deepEqual(plan(), { status: 'waiting', note: 'Merging', at: null, go: true, action: 'merge' });
     const waiting = plan({ approved_at: minutesAgo(2) });
@@ -174,7 +205,7 @@ describe('what the merger does with a PR', () => {
 });
 
 type Comments = Record<number, ReturnType<typeof comment>[]>;
-type FakeGitHubOptions = { behindBy?: number | (() => number); mergeFails?: boolean; conversation?: Comments; threads?: Comments };
+type FakeGitHubOptions = { behindBy?: number | (() => number | Promise<number>); mergeFails?: boolean; conversation?: Comments; threads?: Comments };
 
 // GitHub for some PRs. Every call is recorded, so a test can prove nothing else was written.
 function fakeGitHub(prs: Record<number, Record<string, unknown>>, reviews: Record<number, unknown[]>, { behindBy = 0, mergeFails = false, conversation = {}, threads = {} }: FakeGitHubOptions = {}) {
@@ -186,10 +217,12 @@ function fakeGitHub(prs: Record<number, Record<string, unknown>>, reviews: Recor
   });
   const handlers: Record<string, (args: Record<string, unknown>) => unknown> = {
     'pulls.get': (a) => ({ data: data(a.pull_number as number) }),
+    'pulls.list': (a) => ({ data: Object.keys(prs).map((n) => ({ ...data(Number(n)), number: Number(n) })).filter((p) => p.state === 'open' && p.base.ref === a.base) }),
     'pulls.listReviews': (a) => ({ data: reviews[a.pull_number as number] ?? [] }),
     'issues.listComments': (a) => ({ data: conversation[a.issue_number as number] ?? [] }),
     'pulls.listReviewComments': (a) => ({ data: threads[a.pull_number as number] ?? [] }),
-    'repos.compareCommitsWithBasehead': () => ({ data: { behind_by: typeof behindBy === 'function' ? behindBy() : behindBy } }),
+    'repos.compareCommitsWithBasehead': async () => ({ data: { behind_by: typeof behindBy === 'function' ? await behindBy() : behindBy } }),
+    'repos.createCommitStatus': () => { throw Object.assign(new Error('Forbidden'), { status: 403 }); },
     'pulls.updateBranch': (a) => {
       prs[a.pull_number as number] = { ...prs[a.pull_number as number], head: { sha: NEW, ref: 'b' }, mergeable_state: 'unstable', updated_at: 't2' };
       return { data: {} };
@@ -223,7 +256,7 @@ function fakeGitHub(prs: Record<number, Record<string, unknown>>, reviews: Recor
       },
     },
   } as unknown as GitHub;
-  const writes = () => calls.filter((c) => !['pulls.get', 'pulls.listReviews', 'issues.listComments', 'pulls.listReviewComments', 'repos.compareCommitsWithBasehead'].includes(c.method));
+  const writes = () => calls.filter((c) => !['pulls.get', 'pulls.list', 'pulls.listReviews', 'issues.listComments', 'pulls.listReviewComments', 'repos.compareCommitsWithBasehead'].includes(c.method));
   return { gh, calls, writes };
 }
 
@@ -246,6 +279,59 @@ describe('merging approved PRs in a repo', () => {
   afterEach(() => {
     db.sql.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (const [behind, action] of [[0, 'merge'], [1, 'updateBranch']] as const) {
+    it(`skips ${action} if paused during the branch comparison and allows it after continuing`, async () => {
+      const pause = new MergePause(db);
+      let comparisons = 0;
+      const { gh, writes } = fakeGitHub({ 1: {} }, { 1: [review('alice', 'APPROVED')] }, {
+        behindBy: () => {
+          if (++comparisons === 1) pause.set(true, '@owner');
+          return behind;
+        },
+      });
+      const merger = new MergeAll(gh, cfg, db);
+      await merger.refresh(open(pr(1)));
+      assert.equal(comparisons, 1);
+      assert.deepEqual(writes(), []);
+      assert.deepEqual(merger.page().prs[0].merge, { status: 'held', note: 'Auto-merge is paused', at: null });
+      pause.set(false, '@owner');
+      await merger.refresh(open(pr(1)));
+      assert.deepEqual(writes().map((write) => write.method), [`pulls.${action}`]);
+    });
+  }
+
+  it('skips periodic mergeability reads while paused', async (t) => {
+    const now = Date.parse('2026-01-01T00:00:00.000Z');
+    t.mock.timers.enable({ apis: ['Date'], now });
+    const { gh, calls } = fakeGitHub({ 1: { mergeable_state: 'blocked' } }, { 1: [review('alice', 'APPROVED')] });
+    const merger = new MergeAll(gh, cfg, db);
+    const listed = open(pr(1));
+    await merger.refresh(listed);
+    const pause = new MergePause(db);
+    pause.set(true, '@owner');
+    t.mock.timers.setTime(now + 3 * 60_000);
+    await merger.refresh(listed);
+    assert.equal(calls.filter((call) => call.method === 'pulls.get').length, 1);
+    pause.set(false, '@owner');
+    await merger.refresh(listed);
+    assert.equal(calls.filter((call) => call.method === 'pulls.get').length, 2);
+  });
+
+  it('rechecks a merge-first request that arrives during the branch comparison', async () => {
+    assert.ok(cfg.update({ ...cfg.all, schedule: { ...cfg.schedule, mergeQueueBranches: ['feature'] } }).ok);
+    let markFirst: () => Promise<unknown>;
+    const { gh, writes } = fakeGitHub({ 1: {}, 2: {} }, { 1: [review('alice', 'APPROVED')] }, {
+      behindBy: async () => { await markFirst(); return 1; },
+    });
+    const mergeFirst = new MergeFirst(gh, cfg, db);
+    markFirst = () => mergeFirst.request({ repo: 'acme/docs', number: 2, by: 'alice@example.com' });
+    const merger = new MergeAll(gh, cfg, db, mergeFirst);
+    await merger.refresh(open(pr(1), pr(2)));
+    assert.deepEqual(writes().map((w) => w.method), ['repos.createCommitStatus']);
+    assert.ok(mergeFirst.statusError);
+    assert.equal(merger.page().prs.find((p) => p.number === 1)?.merge.note, 'Waiting for #2 to merge first into feature');
   });
 
   it('merges the checked commit with the repo\'s method, and writes nothing else to GitHub', async () => {

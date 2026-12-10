@@ -498,6 +498,43 @@ export interface MergeAllPage {
   prs: MergeAllRow[];
 }
 
+export const AUTO_MERGE_PAUSED_NOTE = 'Auto-merge is paused';
+
+export type AutoMergeState =
+  | { paused: true; by: string; at: string }
+  | { paused: false; by: null; at: null };
+
+export interface MergeFirstRequest {
+  number: number;
+  title: string | null;
+  url: string;
+  requestedBy: string;
+  requestedAt: string;
+  expiresAt: string;
+  canCancel: boolean;
+  position: number;
+}
+
+export interface MergeFirstQueue {
+  repo: string;
+  base: string;
+  orderChangedBy: string | null;
+  orderChangedAt: string | null;
+  items: MergeFirstRequest[];
+}
+
+export interface MergeFirstPage {
+  hours: number;
+  branches: string[];
+  queues: MergeFirstQueue[];
+  statusError: string | null;
+}
+
+export function ordinal(number: number): string {
+  const suffix = number % 100 >= 11 && number % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][number % 10] ?? 'th';
+  return `${number}${suffix}`;
+}
+
 export type PrRereviewStatus ='queued' | 'already_queued' | 'already_reviewed' | 'not_outdated';
 
 export interface PrRereviewResult {

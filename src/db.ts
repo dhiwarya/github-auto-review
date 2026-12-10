@@ -50,6 +50,19 @@ CREATE INDEX IF NOT EXISTS jobs_pr ON jobs (repo, pr_number);
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_one_review ON jobs (repo, pr_number, head_sha) WHERE kind = 'review';
 `;
 
+const MERGE_ORDER_STATUSES = `
+CREATE TABLE IF NOT EXISTS merge_order_statuses (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head_sha TEXT NOT NULL,
+  base_ref TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('pending', 'success')),
+  description TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (repo, number, head_sha)
+);
+`;
+
 const OTHER_TABLES = `
 CREATE TABLE IF NOT EXISTS findings (
   id INTEGER PRIMARY KEY,
@@ -199,6 +212,30 @@ CREATE TABLE IF NOT EXISTS merge_all_prs (
   PRIMARY KEY (repo, number)
 );
 
+CREATE TABLE IF NOT EXISTS merge_first (
+  id INTEGER PRIMARY KEY,
+  repo TEXT NOT NULL,
+  base_ref TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  title TEXT,
+  requested_by TEXT NOT NULL,
+  requested_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  ended_at TEXT,
+  ended_reason TEXT,
+  position INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS merge_queue_order (
+  repo TEXT NOT NULL,
+  base_ref TEXT NOT NULL,
+  order_changed_by TEXT NOT NULL,
+  order_changed_at TEXT NOT NULL,
+  PRIMARY KEY (repo, base_ref)
+);
+
+${MERGE_ORDER_STATUSES}
+
 CREATE TABLE IF NOT EXISTS questions (
   id INTEGER PRIMARY KEY,
   repo TEXT NOT NULL COLLATE NOCASE,
@@ -237,7 +274,13 @@ export class Db {
     this.sql.exec('PRAGMA foreign_keys = ON;');
     this.sql.exec(OTHER_TABLES);
     this.migrate();
+    this.migrateMergeOrderStatuses();
     this.sql.exec(JOB_INDEXES);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS merge_first_branch ON merge_first (repo, base_ref, position) WHERE ended_at IS NULL;
+      CREATE INDEX IF NOT EXISTS merge_first_pr ON merge_first (repo, number) WHERE ended_at IS NULL;
+      CREATE INDEX IF NOT EXISTS merge_order_pending ON merge_order_statuses (repo, base_ref) WHERE state = 'pending';
+    `);
   }
 
   // Databases from before re-checks allow only one job per commit. SQLite can't drop a
@@ -284,16 +327,39 @@ export class Db {
       ['jobs', 'review_report', 'TEXT'],
       ['jobs', 'scope_job', 'TEXT'],
       ['jobs', 'left_out', 'TEXT'],
+      ['jobs', 'first', 'INTEGER NOT NULL DEFAULT 0'],
       ['findings', 'resolved_as', 'TEXT'],
       ['findings', 'late', 'INTEGER NOT NULL DEFAULT 0'],
       ['pull_requests', 'threads_resolved_sha', 'TEXT'],
       ['merge_all_prs', 'head_ref', 'TEXT'],
       ['merge_all_prs', 'activity_at', 'TEXT'],
       ['merge_all_prs', 'mine', 'INTEGER NOT NULL DEFAULT 0'],
+      ['merge_first', 'position', 'INTEGER NOT NULL DEFAULT 1'],
     ];
     for (const [table, column, type] of added) {
       const cols = this.all<{ name: string }>(`PRAGMA table_info(${table})`).map((c) => c.name);
       if (!cols.includes(column)) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    }
+  }
+
+  private migrateMergeOrderStatuses() {
+    if (!this.all<{ name: string }>('PRAGMA table_info(merge_order_statuses)').some((c) => c.name === 'first_id')) return;
+    this.sql.exec('BEGIN IMMEDIATE');
+    try {
+      // Legacy descriptions were never stored. Keep pending SHAs for cleanup and
+      // let status reconciliation supply the current descriptions.
+      this.sql.exec(`
+        ALTER TABLE merge_order_statuses RENAME TO merge_order_statuses_legacy;
+        ${MERGE_ORDER_STATUSES}
+        INSERT INTO merge_order_statuses (repo, number, head_sha, base_ref, state, description, updated_at)
+          SELECT s.repo, s.number, s.head_sha, f.base_ref, s.state, '', s.updated_at
+          FROM merge_order_statuses_legacy s JOIN merge_first f ON f.id = s.first_id;
+        DROP TABLE merge_order_statuses_legacy;
+        COMMIT;
+      `);
+    } catch (err) {
+      this.sql.exec('ROLLBACK');
+      throw err;
     }
   }
 
@@ -315,14 +381,22 @@ export class Db {
     return this.get<Job>('SELECT * FROM jobs WHERE id = ?', id);
   }
 
+  private reviewPriority(repo: string, number: number, at: string): number {
+    return Number(!!this.get(
+      'SELECT 1 FROM merge_first WHERE repo = ? AND number = ? AND ended_at IS NULL AND expires_at > ? LIMIT 1',
+      repo.toLowerCase(), number, at,
+    ));
+  }
+
   insertJob(j: Pick<Job, 'repo' | 'pr_number' | 'pr_title' | 'pr_url' | 'author' | 'head_sha' | 'base_sha' | 'since_sha' | 'mode' | 'source' | 'dry_run' | 'state' | 'additions' | 'deletions' | 'changed_files'> & { kind?: Job['kind']; reviews?: string | null; skip_reason?: string | null }): Job {
     const t = nowIso();
     const res = this.run(
       `INSERT INTO jobs (repo, pr_number, pr_title, pr_url, author, head_sha, base_sha, since_sha, kind, reviews, mode, source, dry_run, state,
-         skip_reason, additions, deletions, changed_files, created_at, updated_at, finished_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         skip_reason, additions, deletions, changed_files, created_at, updated_at, finished_at, first)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       j.repo, j.pr_number, j.pr_title, j.pr_url, j.author, j.head_sha, j.base_sha, j.since_sha, j.kind ?? 'review', j.reviews ?? null, j.mode, j.source, j.dry_run, j.state,
       j.skip_reason ?? null, j.additions, j.deletions, j.changed_files, t, t, j.state === 'skipped' ? t : null,
+      j.state === 'queued' || j.state === 'waiting' ? this.reviewPriority(j.repo, j.pr_number, t) : 0,
     );
     const job = this.job(Number(res.lastInsertRowid))!;
     bus.emitJob(this.withCounts(job));
@@ -330,11 +404,17 @@ export class Db {
   }
 
   updateJob(id: number, patch: Partial<Job>): Job {
-    const keys = Object.keys(patch).filter((k) => k !== 'id' && k !== 'counts');
+    const at = nowIso();
+    const valuesByKey: Partial<Job> & { first?: number } = { ...patch };
+    if (patch.state === 'queued' || patch.state === 'waiting') {
+      const job = this.job(id)!;
+      valuesByKey.first = this.reviewPriority(patch.repo ?? job.repo, patch.pr_number ?? job.pr_number, at);
+    }
+    const keys = Object.keys(valuesByKey).filter((k) => k !== 'id' && k !== 'counts');
     if (keys.length) {
       const sets = keys.map((k) => `${k} = ?`).join(', ');
-      const values = keys.map((k) => (patch as Record<string, SQLInputValue>)[k] ?? null);
-      this.run(`UPDATE jobs SET ${sets}, updated_at = ? WHERE id = ?`, ...values, nowIso(), id);
+      const values = keys.map((k) => (valuesByKey as Record<string, SQLInputValue>)[k] ?? null);
+      this.run(`UPDATE jobs SET ${sets}, updated_at = ? WHERE id = ?`, ...values, at, id);
     }
     const job = this.job(id)!;
     bus.emitJob(this.withCounts(job));
