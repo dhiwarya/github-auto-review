@@ -227,7 +227,9 @@ A second, separate merger handles every open PR in a repo, whether you reviewed 
 
 Turn on this merger's **Merge even if checks fail** option (off by default) to merge while optional checks fail or are still running. Required checks still block the merge.
 
-If the branch is behind its base, it updates the branch first (GitHub's "Update branch"), then merges on a later check once the merge conditions are met. It never comments, reviews, labels, requests reviewers or deletes branches: its only GitHub writes are the branch update and the merge. Drafts, PRs into excluded base branches (`main` and `dev` by default; an empty list allows any) and dry runs are skipped. It reads at most five PRs per check, and approved PRs waiting on checks every two minutes. A refused update or merge shows on the Auto-merge page and is retried after 30 minutes, or sooner when the PR changes.
+By default, if the branch is behind its base, it updates the branch first (GitHub's "Update branch"), then merges on a later check once the merge conditions are met. It never comments, reviews, labels, requests reviewers or deletes branches: its only GitHub writes are the branch update and the merge. Drafts, PRs into excluded base branches (`main` and `dev` by default; an empty list allows any) and dry runs are skipped. It reads at most five PRs per check, and approved PRs waiting on checks every two minutes. A refused update or merge shows on the Auto-merge page and is retried after 30 minutes, or sooner when the PR changes.
+
+Add branch names or patterns such as `dev` or `unit/*` to **Never update branches for PRs into or from** to skip automatic updates when either branch matches. The PR merges without an update when GitHub allows it and otherwise waits for its author.
 
 ## Safety model
 

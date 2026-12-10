@@ -91,14 +91,17 @@ export const RepoSchema = z.object({
     })
     .prefault({}),
   // Merge any open PR in the repo, reviewed by you or not, once more than half of its
-  // reviewers approved and nobody's latest review asks for changes. A branch that is behind
-  // its base is updated first. Never comments, reviews or labels; only updates and merges.
+  // reviewers approved and nobody's latest review asks for changes. By default, a branch that
+  // is behind its base is updated first. Never comments, reviews or labels; only updates and merges.
   mergeAll: z
     .object({
       enabled: z.boolean().default(false),
       method: z.enum(['squash', 'merge', 'rebase']).default('squash'),
       // Base branches whose PRs are never merged this way. An empty list allows any.
       excludeBranches: z.array(z.string().trim().min(1)).default(['main', 'dev']),
+      // Never update a PR's branch if it merges into or from one of these names or patterns.
+      // The PR merges without an update when GitHub allows it, and otherwise waits.
+      noUpdateBranches: z.array(z.string().trim().min(1)).default([]),
       // How long to wait after the latest approval, so there is time to hold it.
       delayMin: int(0, 1440).default(5),
       // Merge while checks GitHub doesn't require are failing or still running.

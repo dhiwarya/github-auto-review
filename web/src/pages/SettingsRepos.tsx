@@ -329,7 +329,7 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
           checked={repo.mergeAll.enabled}
           onChange={(v) => set((r) => void (r.mergeAll.enabled = v))}
           label={<strong>Merge every approved PR</strong>}
-          hint="Merges once more than half of the PR's reviewers approved (everyone requested plus everyone who reviewed; a team counts once; the author never counts) and nobody's latest review asks for changes, and GitHub says it can merge. Updates a branch that is behind its base first. Never comments, reviews or labels. See and hold PRs on the Auto-merge page."
+          hint="Merges once more than half of the PR's reviewers approved (everyone requested plus everyone who reviewed; a team counts once; the author never counts) and nobody's latest review asks for changes, and GitHub says it can merge. By default, updates branches that are behind their base. Never comments, reviews or labels. See and hold PRs on the Auto-merge page."
         />
         {repo.mergeAll.enabled && (
           <>
@@ -352,6 +352,13 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
               error={err('mergeAll.excludeBranches')}
             >
               <ListInput value={repo.mergeAll.excludeBranches} onChange={(v) => set((r) => void (r.mergeAll.excludeBranches = v))} />
+            </Field>
+            <Field
+              label="Never update branches for PRs into or from"
+              hint="Names or patterns such as dev. Such a PR merges without an update when GitHub allows it, and otherwise waits for its author."
+              error={err('mergeAll.noUpdateBranches')}
+            >
+              <ListInput value={repo.mergeAll.noUpdateBranches} onChange={(v) => set((r) => void (r.mergeAll.noUpdateBranches = v))} />
             </Field>
             <Field label="Wait after the approval" hint="Time to hold it from the Auto-merge page. Counts from the latest approval." error={err('mergeAll.delayMin')}>
               <NumberInput value={repo.mergeAll.delayMin} min={0} max={1440} suffix="minutes" onChange={(v) => set((r) => void (r.mergeAll.delayMin = v))} />

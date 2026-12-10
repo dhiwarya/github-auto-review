@@ -69,12 +69,14 @@ describe('who approved, by the majority rule', () => {
 });
 
 const record = (over: Partial<MergeAllRecord> = {}): MergeAllRecord => ({
-  repo: 'acme/docs', number: 1, title: 'Docs', url: 'u', author: 'author', state: 'open', draft: 0, head_sha: HEAD, base_ref: 'feature',
+  repo: 'acme/docs', number: 1, title: 'Docs', url: 'u', author: 'author', state: 'open', draft: 0, head_sha: HEAD, head_ref: 'feature/x', base_ref: 'feature',
   mergeable_state: 'clean', approvals: '["alice"]', objections: '[]', pending: '[]', approved_at: minutesAgo(30), gh_updated_at: 't1',
   checked_at: new Date().toISOString(), hold: 0, note: null, failed_sha: null, failed_at: null, updated_from_sha: null, merged_at: null,
   merged_by: null, merged_by_app: 0, ...over,
 });
-const on = { dryRun: false, mergeAll: { enabled: true, method: 'squash' as const, excludeBranches: ['main', 'dev'], delayMin: 5, ignoreFailingChecks: false } };
+const on: Parameters<typeof mergeAllPlan>[1] = {
+  dryRun: false, mergeAll: { enabled: true, method: 'squash', excludeBranches: ['main', 'dev'], noUpdateBranches: [], delayMin: 5, ignoreFailingChecks: false },
+};
 const plan = (over: Partial<MergeAllRecord> = {}, s = on) => mergeAllPlan(record(over), s);
 
 describe('what the merger does with a PR', () => {
@@ -91,6 +93,21 @@ describe('what the merger does with a PR', () => {
     const after = plan({ mergeable_state: 'behind', updated_from_sha: HEAD });
     assert.equal(after.go, false);
     assert.equal(after.note, 'Branch updated, waiting for GitHub');
+  });
+
+  it('waits when a behind PR targets or comes from a branch on the no-update list', () => {
+    const settings = { ...on, mergeAll: { ...on.mergeAll, excludeBranches: ['main'], noUpdateBranches: ['dev', 'unit/*'] } };
+    for (const [base, head, matched] of [
+      ['dev', 'feature/x', 'dev'],
+      ['feature/x', 'dev', 'dev'],
+      ['feature/x', 'unit/x', 'unit/x'],
+    ]) {
+      assert.deepEqual(plan({ mergeable_state: 'behind', base_ref: base, head_ref: head }, settings), {
+        status: 'waiting', note: `Behind ${base}; not updated automatically for PRs into or from ${matched}`, at: null, go: false, action: null,
+      });
+    }
+    assert.equal(plan({ mergeable_state: 'behind' }, settings).action, 'update');
+    assert.equal(plan({ mergeable_state: 'behind', head_ref: null }, settings).action, 'update');
   });
 
   it('stays off when switched off, in a dry run, or for an excluded base branch', () => {
@@ -264,8 +281,39 @@ describe('merging approved PRs in a repo', () => {
 
   it('updates instead of merging when the base moved on, even if GitHub doesn\'t require it', async () => {
     const { gh, writes } = fakeGitHub({ 1: {} }, { 1: [review('alice', 'APPROVED')] }, { behindBy: 3 });
+    assert.deepEqual(cfg.forRepo('acme/docs').mergeAll.noUpdateBranches, []);
     await new MergeAll(gh, cfg, db).refresh(open(pr(1)));
     assert.deepEqual(writes().map((c) => c.method), ['pulls.updateBranch']);
+  });
+
+  it('merges directly when GitHub allows it and the base is on the no-update list', async () => {
+    const { mergeAll } = cfg.forRepo('acme/docs');
+    setRepo(cfg, 'acme/docs', { mergeAll: { ...mergeAll, noUpdateBranches: ['dev'] } });
+    const { gh, calls, writes } = fakeGitHub({ 1: { base: { ref: 'dev', repo: { full_name: 'acme/docs' } } } }, { 1: [review('alice', 'APPROVED')] }, { behindBy: 3 });
+    await new MergeAll(gh, cfg, db).refresh(open(pr(1, { baseRef: 'dev' })));
+    assert.deepEqual(writes().map((c) => c.method), ['pulls.merge']);
+    assert.equal(calls.some((c) => c.method === 'repos.compareCommitsWithBasehead'), false);
+  });
+
+  it('reads and stores the head branch of a pre-migration PR before updating', async () => {
+    const { gh, calls, writes } = fakeGitHub({ 1: { mergeable_state: 'behind', head: { sha: HEAD, ref: 'dev' } } }, { 1: [review('alice', 'APPROVED')] });
+    const { mergeAll } = cfg.forRepo('acme/docs');
+    setRepo(cfg, 'acme/docs', { mergeAll: { ...mergeAll, delayMin: 60 } });
+    await new MergeAll(gh, cfg, db).refresh(open(pr(1)));
+
+    db.sql.exec('ALTER TABLE merge_all_prs DROP COLUMN head_ref');
+    db.sql.close();
+    db = new Db(dir);
+    cfg = new SettingsStore(db);
+    setRepo(cfg, 'acme/docs', { mergeAll: { ...mergeAll, noUpdateBranches: ['dev'] } });
+    const merger = new MergeAll(gh, cfg, db);
+    assert.equal(merger.record('acme/docs', 1)!.head_ref, null);
+
+    await merger.refresh(open(pr(1)));
+    assert.equal(calls.filter((c) => c.method === 'pulls.get').length, 2);
+    assert.equal(merger.record('acme/docs', 1)!.head_ref, 'dev');
+    assert.deepEqual(writes(), []);
+    assert.equal(merger.page().prs[0].merge.note, 'Behind feature; not updated automatically for PRs into or from dev');
   });
 
   it('doesn\'t merge when the fresh read shows a new objection', async () => {

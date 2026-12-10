@@ -1,6 +1,6 @@
 // "Merge approved PRs": merges any open PR in a repo, whoever reviewed it, once more than
-// half of its reviewers approved and nobody's latest review asks for changes. A branch that
-// is behind its base is updated first, then merged on a later check once GitHub allows it.
+// half of its reviewers approved and nobody's latest review asks for changes. By default, a
+// branch behind its base is updated first, then merged on a later check once GitHub allows it.
 //
 // It never writes anything on the PR itself: no comments, reviews, labels or review requests.
 // The only GitHub writes are "update branch" and the merge. What it did is recorded here.
@@ -26,6 +26,7 @@ export interface MergeAllRecord {
   state: 'open' | 'closed' | 'merged';
   draft: number;
   head_sha: string;
+  head_ref: string | null;
   base_ref: string;
   mergeable_state: string | null;
   approvals: string; // JSON string[]
@@ -126,6 +127,12 @@ export interface MergeAllPlan {
   action: 'merge' | 'update' | null;
 }
 
+function noUpdateBranch(r: MergeAllRecord, patterns: string[]): string | null {
+  if (branchExcluded(r.base_ref, patterns)) return r.base_ref;
+  if (r.head_ref && branchExcluded(r.head_ref, patterns)) return r.head_ref;
+  return null;
+}
+
 // What the merger does with this PR right now. Pure, so the page can show it and tests can
 // check it; the PR is read fresh from GitHub before anything is done.
 export function mergeAllPlan(r: MergeAllRecord, s: Pick<RepoSettings, 'dryRun' | 'mergeAll'>, now = Date.now()): MergeAllPlan {
@@ -153,9 +160,12 @@ export function mergeAllPlan(r: MergeAllRecord, s: Pick<RepoSettings, 'dryRun' |
   const due = Date.parse(r.approved_at ?? '') + s.mergeAll.delayMin * 60_000;
   if (Number.isFinite(due) && now < due) return plan('waiting', 'Merges after the wait', new Date(due).toISOString());
   switch (r.mergeable_state) {
-    case 'behind':
+    case 'behind': {
+      const branch = noUpdateBranch(r, s.mergeAll.noUpdateBranches);
+      if (branch) return plan('waiting', `Behind ${r.base_ref}; not updated automatically for PRs into or from ${branch}`);
       if (r.updated_from_sha === r.head_sha) return plan('waiting', 'Branch updated, waiting for GitHub');
       return plan('waiting', 'Updating the branch', null, 'update');
+    }
     case 'draft': return plan('none', 'The PR is a draft');
     case 'blocked': return plan('waiting', 'Waiting for required checks or reviews');
     case 'unstable':
@@ -188,6 +198,7 @@ export async function fetchMergeAllPr(gh: GitHub, repo: string, number: number):
     state: p.merged ? 'merged' : p.state === 'closed' ? 'closed' : 'open',
     draft: p.draft ? 1 : 0,
     head_sha: p.head.sha,
+    head_ref: p.head.ref,
     base_ref: p.base.ref,
     mergeable_state: p.mergeable_state ?? null,
     approvals: JSON.stringify(summary.approvals),
@@ -329,7 +340,8 @@ export class MergeAll {
 
     // GitHub says "behind" only when the repo requires up-to-date branches; ask directly.
     let action = plan.action;
-    if (action === 'merge' && (await behindBy(this.gh, row.repo, row.base_ref, row.head_sha)) > 0) {
+    const { noUpdateBranches } = this.cfg.forRepo(row.repo).mergeAll;
+    if (action === 'merge' && !noUpdateBranch(row, noUpdateBranches) && (await behindBy(this.gh, row.repo, row.base_ref, row.head_sha)) > 0) {
       if (row.updated_from_sha === row.head_sha) return true; // already asked GitHub to update it
       action = 'update';
     }
