@@ -25,7 +25,7 @@ const record = (over: Partial<PrRecord> = {}): PrRecord => ({
   merge_failed_sha: null, merge_failed_at: null, threads_resolved_sha: null, ...over,
 });
 const on: Parameters<typeof mergePlan>[1] = {
-  enabled: true, dryRun: false, merge: { enabled: true, method: 'squash', delayMin: 10, deleteBranch: false, excludeBranches: [], ignoreFailingChecks: false },
+  enabled: true, dryRun: false, merge: { enabled: true, method: 'squash', delayMin: 10, deleteBranch: false, excludeBranches: [], ignoreFailingChecks: false, keepBranches: ['main', 'master', 'dev'] },
 };
 const plan = (over: Partial<PrRecord> = {}, s = on) => mergePlan(record(over), s, 'me');
 
@@ -115,11 +115,19 @@ type Review = { user: { login: string }; state: string; commit_id: string; submi
 const thread = (id: string, startedBy: string | null, isResolved = false) => ({
   id, isResolved, comments: { nodes: [{ author: startedBy === null ? null : { login: startedBy } }] },
 });
-type FakeThreads = { pages?: ReturnType<typeof thread>[][]; resolveError?: (id: string) => Error | undefined };
+type FakeGitHubOptions = {
+  pages?: ReturnType<typeof thread>[][];
+  resolveError?: (id: string) => Error | undefined;
+  defaultBranch?: string;
+  protectedBranch?: boolean;
+  openPrs?: { number: number }[];
+  listError?: Error;
+};
 
 // GitHub for one PR: its details, its reviews and threads, and what was merged or deleted.
-function fakeGitHub(pr: Record<string, unknown> = {}, reviews: Review[] = [], mergeFails?: { status: number; message: string }, { pages = [[]], resolveError }: FakeThreads = {}) {
-  const calls = { get: 0, reviews: 0, merged: [] as unknown[], deleted: [] as string[], threadPages: [] as (string | null)[], resolved: [] as string[] };
+function fakeGitHub(pr: Record<string, unknown> = {}, reviews: Review[] = [], mergeFails?: { status: number; message: string }, options: FakeGitHubOptions = {}) {
+  const { pages = [[]], resolveError, defaultBranch = 'main', protectedBranch = false, openPrs = [], listError } = options;
+  const calls = { get: 0, reviews: 0, merged: [] as unknown[], deleted: [] as string[], branchChecks: [] as unknown[], threadPages: [] as (string | null)[], resolved: [] as string[] };
   const data = () => ({
     title: 'Fix', html_url: 'https://github.com/acme/api/pull/1', user: { login: 'author' }, draft: false, state: 'open', merged: false,
     head: { sha: HEAD, ref: 'fix', repo: { full_name: 'acme/api' } }, base: { sha: 'b'.repeat(40), ref: 'main', repo: { full_name: 'acme/api' } },
@@ -149,11 +157,26 @@ function fakeGitHub(pr: Record<string, unknown> = {}, reviews: Review[] = [], me
         pulls: {
           get: async () => (calls.get++, { data: data() }),
           listReviews: async () => (calls.reviews++, { data: reviews }),
+          list: async (args: unknown) => {
+            calls.branchChecks.push({ method: 'pulls.list', args });
+            if (listError) throw listError;
+            return { data: openPrs };
+          },
           merge: async (args: unknown) => {
             if (mergeFails) throw Object.assign(new Error(mergeFails.message), { status: mergeFails.status, response: { data: { message: mergeFails.message } } });
             calls.merged.push(args);
             Object.assign(pr, { state: 'closed', merged: true });
             return { data: { merged: true } };
+          },
+        },
+        repos: {
+          get: async (args: unknown) => {
+            calls.branchChecks.push({ method: 'repos.get', args });
+            return { data: { default_branch: defaultBranch } };
+          },
+          getBranch: async (args: unknown) => {
+            calls.branchChecks.push({ method: 'repos.getBranch', args });
+            return { data: { protected: protectedBranch } };
           },
         },
         git: { deleteRef: async (a: { ref: string }) => void calls.deleted.push(a.ref) },
@@ -218,12 +241,22 @@ describe('keeping reviewed PRs up to date, and merging them', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it('defaults the branch keep list to main, master and dev', () => {
+    assert.deepEqual(cfg.forRepo('acme/api').merge.keepBranches, ['main', 'master', 'dev']);
+  });
+
   it('merges the approved commit with the repo\'s method, then deletes the branch', async () => {
     const approval = review('me', 'APPROVED');
     const { gh, calls } = fakeGitHub({}, [approval]);
     const tracker = new PrTracker(gh, cfg, db);
     await tracker.refresh(open());
     assert.deepEqual(calls.merged, [{ owner: 'acme', repo: 'api', pull_number: 1, sha: HEAD, merge_method: 'rebase' }], 'only the approved commit can be merged');
+    const repo = { owner: 'acme', repo: 'api' };
+    assert.deepEqual(calls.branchChecks, [
+      { method: 'repos.get', args: repo },
+      { method: 'repos.getBranch', args: { ...repo, branch: 'fix' } },
+      { method: 'pulls.list', args: { ...repo, base: 'fix', state: 'open', per_page: 1 } },
+    ]);
     assert.deepEqual(calls.deleted, ['heads/fix']);
     const [row] = tracker.rows();
     assert.equal(row.state, 'merged');
@@ -231,6 +264,39 @@ describe('keeping reviewed PRs up to date, and merging them', () => {
     assert.equal(row.review, 'approved');
     assert.equal(row.approvedAt, approval.submitted_at);
     assert.ok(db.events(jobId).some((e) => e.message === 'Merged by auto-merge (rebase) into main'));
+  });
+
+  const keptBranches: { branch: string; reason: string; checks: number; keepBranches?: string[]; options?: FakeGitHubOptions }[] = [
+    { branch: 'dev', reason: "it's on the keep list", checks: 0 },
+    { branch: 'unit/team', reason: "it's on the keep list", checks: 0, keepBranches: ['unit/*'] },
+    { branch: 'trunk', reason: "it's the default branch", checks: 1, options: { defaultBranch: 'trunk' } },
+    { branch: 'release/v1', reason: "it's a protected branch", checks: 2, options: { protectedBranch: true } },
+    { branch: 'unit/team', reason: 'other open PRs merge into it', checks: 3, options: { openPrs: [{ number: 2 }] } },
+    { branch: 'feature/x', reason: "couldn't check whether it's safe to delete", checks: 3, options: { listError: new Error('Permission denied') } },
+  ];
+  for (const { branch, reason, checks, keepBranches, options } of keptBranches) {
+    it(`keeps ${branch} after merging when ${reason}`, async () => {
+      if (keepBranches) {
+        const { merge } = cfg.forRepo('acme/api');
+        setRepo(cfg, 'acme/api', { merge: { ...merge, keepBranches } });
+      }
+      const head = { sha: HEAD, ref: branch, repo: { full_name: 'acme/api' } };
+      const { gh, calls } = fakeGitHub({ head }, [review('me', 'APPROVED')], undefined, options);
+      await new PrTracker(gh, cfg, db).refresh(open());
+      assert.equal(calls.merged.length, 1);
+      assert.equal(calls.branchChecks.length, checks);
+      assert.deepEqual(calls.deleted, []);
+      assert.ok(db.events(jobId).some((e) => e.message === `Kept the branch ${branch}: ${reason}`));
+    });
+  }
+
+  it('keeps the branch and propagates a rate limit during a safety check', async () => {
+    const error = Object.assign(new Error('Too many requests'), { status: 429 });
+    const { gh, calls } = fakeGitHub({}, [review('me', 'APPROVED')], undefined, { listError: error });
+    const tracker = new PrTracker(gh, cfg, db);
+    await assert.rejects(tracker.refresh(open()), (err) => err === error);
+    assert.equal(tracker.rows()[0].state, 'merged');
+    assert.deepEqual(calls.deleted, []);
   });
 
   it('rechecks and merges an unstable PR when the repo allows it', async () => {

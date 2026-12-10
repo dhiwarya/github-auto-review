@@ -310,6 +310,15 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
               label="Delete the branch after merging"
               hint="Only branches in this repo, not forks."
             />
+            {repo.merge.deleteBranch && (
+              <Field
+                label="Never delete these branches"
+                hint="Names or patterns such as unit/*. The default branch, protected branches and branches other open PRs merge into are always kept."
+                error={err('merge.keepBranches')}
+              >
+                <ListInput value={repo.merge.keepBranches} onChange={(v) => set((r) => void (r.merge.keepBranches = v))} />
+              </Field>
+            )}
             <p className="small muted">The GitHub login needs write access to merge. For a fine-grained token, that's Contents: write.</p>
           </>
         )}

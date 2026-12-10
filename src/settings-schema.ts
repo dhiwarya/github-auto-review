@@ -86,6 +86,8 @@ export const RepoSchema = z.object({
       ignoreFailingChecks: z.boolean().default(false),
       // Delete the PR's branch after merging, when it's in the same repo.
       deleteBranch: z.boolean().default(false),
+      // Branches never deleted after a merge. Use names or patterns such as release/*.
+      keepBranches: z.array(z.string().trim().min(1)).default(['main', 'master', 'dev']),
     })
     .prefault({}),
   // Merge any open PR in the repo, reviewed by you or not, once more than half of its

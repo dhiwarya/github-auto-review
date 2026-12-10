@@ -214,6 +214,8 @@ PRs into excluded base branches are never auto-merged. The default list is `main
 
 The app merges only the commit that was approved: if a push lands in between, GitHub refuses the merge. It never merges during a dry run, a draft PR, or a PR in a repo that is switched off. If GitHub refuses, the reason shows on the Pull requests page and the app tries again after 30 minutes, or sooner when the PR changes. The method (squash, merge commit or rebase) is set per repo, and the branch can be deleted afterwards. Merging needs write access: for a fine-grained token, Contents: write.
 
+**Never delete these branches** defaults to `main`, `master`, and `dev` and accepts branch names or patterns such as `unit/*`. The app also keeps the repository's default branch, protected branches, and branches that other open PRs target, and keeps the branch if it can't verify that deletion is safe.
+
 ### Merging every approved PR
 
 A second, separate merger handles every open PR in a repo, whether you reviewed it or not. It's off by default and set per repo under **Merge approved PRs (all PRs)**. It merges a PR once all of these hold:

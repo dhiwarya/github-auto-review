@@ -317,6 +317,25 @@ export class PrTracker {
     else console.log(`[prs] ${row.repo}#${row.number}: ${message}`);
   }
 
+  private async whyKeepBranch(row: PrRecord, keepBranches: string[]): Promise<string | null> {
+    const branch = row.head_ref;
+    if (branchExcluded(branch, keepBranches)) return "it's on the keep list";
+    const repo = splitRepo(row.repo);
+    const { repos, pulls } = this.gh.octokit.rest;
+    try {
+      const { data: repository } = await repos.get(repo);
+      if (repository.default_branch === branch) return "it's the default branch";
+      const { data: details } = await repos.getBranch({ ...repo, branch });
+      if (details.protected) return "it's a protected branch";
+      const { data: openPrs } = await pulls.list({ ...repo, base: branch, state: 'open', per_page: 1 });
+      if (openPrs.length) return 'other open PRs merge into it';
+      return null;
+    } catch (err) {
+      if (rateLimited(err)) throw err;
+      return "couldn't check whether it's safe to delete";
+    }
+  }
+
   // Reads the PR fresh, checks again, and merges only the commit that was approved.
   private async merge(stale: PrRecord) {
     const settings = this.cfg.forRepo(stale.repo);
@@ -343,6 +362,11 @@ export class PrTracker {
     );
     this.note(row, `${note} into ${row.base_ref}`);
     if (settings.merge.deleteBranch && row.head_repo?.toLowerCase() === row.repo.toLowerCase()) {
+      const reason = await this.whyKeepBranch(row, settings.merge.keepBranches);
+      if (reason) {
+        this.note(row, `Kept the branch ${row.head_ref}: ${reason}`);
+        return;
+      }
       try {
         await this.gh.octokit.rest.git.deleteRef({ ...splitRepo(row.repo), ref: `heads/${row.head_ref}` });
         this.note(row, `Deleted the branch ${row.head_ref}`);
