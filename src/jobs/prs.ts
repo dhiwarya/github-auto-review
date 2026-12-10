@@ -58,7 +58,6 @@ const WAITING_EVERY_MS = 60_000;
 // PRs in a repo that is no longer watched: looked up this often while open.
 const UNWATCHED_EVERY_MS = 60 * 60_000;
 const RETRY_FAILED_MS = 30 * 60_000;
-const MERGEABLE = new Set(['clean', 'has_hooks']);
 
 const list = (json: string): string[] => {
   try {
@@ -108,9 +107,13 @@ export function mergePlan(r: PrRecord, s: Pick<RepoSettings, 'enabled' | 'dryRun
     case 'behind': return plan('blocked', 'Branch is behind the base branch');
     case 'draft': return plan('blocked', 'The PR is a draft');
     case 'blocked': return plan('waiting', 'Waiting for required checks or reviews');
-    case 'unstable': return plan('waiting', 'Some checks are failing or still running');
+    case 'unstable':
+      if (!s.merge.ignoreFailingChecks) return plan('waiting', 'Some checks are failing or still running');
+      break;
+    case 'clean':
+    case 'has_hooks': break;
+    default: return plan('waiting', 'Waiting for GitHub to say it can merge');
   }
-  if (!MERGEABLE.has(r.mergeable_state ?? '')) return plan('waiting', 'Waiting for GitHub to say it can merge');
   if (r.merge_failed_sha === r.head_sha && r.merge_failed_at) {
     const retry = Date.parse(r.merge_failed_at) + RETRY_FAILED_MS;
     if (now < retry) return plan('failed', r.merge_note ?? 'Merge failed', new Date(retry).toISOString());
@@ -333,7 +336,7 @@ export class PrTracker {
       this.note(row, `Auto-merge failed: ${why}. Trying again in 30 minutes, or when the PR changes.`, 'warn');
       return;
     }
-    const note = `Merged by auto-merge (${method})`;
+    const note = `Merged by auto-merge (${method}${row.mergeable_state === 'unstable' ? ', checks failing' : ''})`;
     this.db.run(
       `UPDATE pull_requests SET state = 'merged', merged_at = ?, merged_by = ?, merge_note = ?, merge_failed_sha = NULL, merge_failed_at = NULL WHERE repo = ? AND number = ?`,
       nowIso(), this.gh.me, note, row.repo, row.number,

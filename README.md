@@ -205,8 +205,10 @@ Off by default, and set per repo. When it's on, the app merges a PR once all of 
 
 - Your standing review approves the PR's latest commit. That's an approval the app published, or a draft you submitted as an approval yourself.
 - Nobody else's standing review requests changes.
-- GitHub says it can merge: required checks passed, branch rules met, no conflicts. A check that is failing or still running holds it, even one that isn't required.
+- GitHub says it can merge: required checks passed, branch rules met, no conflicts.
 - The wait after the approval is over (10 minutes by default), and you haven't held the PR.
+
+Turn on **Merge even if checks fail** for the repo to merge while optional checks fail or are still running. The option is off by default, and required checks still block the merge.
 
 PRs into excluded base branches are never auto-merged. The default list is `main` and `dev`. The list accepts branch names and patterns such as `release/*`. An empty list allows auto-merge into any base branch.
 
@@ -221,7 +223,9 @@ A second, separate merger handles every open PR in a repo, whether you reviewed 
 - The wait after the latest approval is over (5 minutes by default), and you haven't held the PR on the **Auto-merge** page.
 - GitHub says it can merge: required checks passed, branch rules met, no conflicts.
 
-If the branch is behind its base, it updates the branch first (GitHub's "Update branch"), then merges on a later check once the checks pass again. It never comments, reviews, labels, requests reviewers or deletes branches: its only GitHub writes are the branch update and the merge. Drafts, PRs into excluded base branches (`main` and `dev` by default; an empty list allows any) and dry runs are skipped. It reads at most five PRs per check, and approved PRs waiting on checks every two minutes. A refused update or merge shows on the Auto-merge page and is retried after 30 minutes, or sooner when the PR changes.
+Turn on this merger's **Merge even if checks fail** option (off by default) to merge while optional checks fail or are still running. Required checks still block the merge.
+
+If the branch is behind its base, it updates the branch first (GitHub's "Update branch"), then merges on a later check once the merge conditions are met. It never comments, reviews, labels, requests reviewers or deletes branches: its only GitHub writes are the branch update and the merge. Drafts, PRs into excluded base branches (`main` and `dev` by default; an empty list allows any) and dry runs are skipped. It reads at most five PRs per check, and approved PRs waiting on checks every two minutes. A refused update or merge shows on the Auto-merge page and is retried after 30 minutes, or sooner when the PR changes.
 
 ## Safety model
 

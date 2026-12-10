@@ -25,7 +25,7 @@ const record = (over: Partial<PrRecord> = {}): PrRecord => ({
   merge_failed_sha: null, merge_failed_at: null, threads_resolved_sha: null, ...over,
 });
 const on: Parameters<typeof mergePlan>[1] = {
-  enabled: true, dryRun: false, merge: { enabled: true, method: 'squash', delayMin: 10, deleteBranch: false, excludeBranches: [] },
+  enabled: true, dryRun: false, merge: { enabled: true, method: 'squash', delayMin: 10, deleteBranch: false, excludeBranches: [], ignoreFailingChecks: false },
 };
 const plan = (over: Partial<PrRecord> = {}, s = on) => mergePlan(record(over), s, 'me');
 
@@ -79,9 +79,21 @@ describe('when auto-merge merges', () => {
     assert.equal(plan({ mergeable_state: 'dirty' }).note, 'Has merge conflicts');
     assert.equal(plan({ mergeable_state: 'behind' }).status, 'blocked');
     assert.deepEqual(plan({ mergeable_state: 'blocked' }), { status: 'waiting', note: 'Waiting for required checks or reviews', at: null, go: false });
-    assert.equal(plan({ mergeable_state: 'unstable' }).go, false, 'a failing or running check is never merged over');
+    assert.deepEqual(plan({ mergeable_state: 'unstable' }), { status: 'waiting', note: 'Some checks are failing or still running', at: null, go: false });
     assert.equal(plan({ mergeable_state: 'unknown' }).go, false);
     assert.equal(plan({ mergeable_state: null }).go, false);
+  });
+
+  it('can merge with failing optional checks once the wait is over', () => {
+    const settings = { ...on, merge: { ...on.merge, ignoreFailingChecks: true } };
+    const unstable = { mergeable_state: 'unstable' };
+    const waiting = plan({ ...unstable, my_review_at: minutesAgo(3) }, settings);
+    assert.equal(waiting.go, false);
+    assert.equal(waiting.note, 'Merges after the wait');
+    assert.ok(waiting.at);
+    assert.deepEqual(plan(unstable, settings), { status: 'waiting', note: 'Merging', at: null, go: true });
+    assert.deepEqual(plan({ mergeable_state: 'blocked' }, settings), { status: 'waiting', note: 'Waiting for required checks or reviews', at: null, go: false });
+    assert.equal(plan({ ...unstable, merge_failed_sha: HEAD, merge_failed_at: minutesAgo(5) }, settings).status, 'failed');
   });
 
   it("doesn't retry a failed merge of the same commit for a while", () => {
@@ -219,6 +231,21 @@ describe('keeping reviewed PRs up to date, and merging them', () => {
     assert.equal(row.review, 'approved');
     assert.equal(row.approvedAt, approval.submitted_at);
     assert.ok(db.events(jobId).some((e) => e.message === 'Merged by auto-merge (rebase) into main'));
+  });
+
+  it('rechecks and merges an unstable PR when the repo allows it', async () => {
+    const { gh, calls } = fakeGitHub({ mergeable_state: 'unstable' }, [review('me', 'APPROVED')]);
+    const tracker = new PrTracker(gh, cfg, db);
+    const { merge } = cfg.forRepo('acme/api');
+    assert.equal(merge.ignoreFailingChecks, false);
+    await tracker.refresh(open());
+    assert.equal(calls.merged.length, 0);
+
+    setRepo(cfg, 'acme/api', { merge: { ...merge, ignoreFailingChecks: true } });
+    await tracker.refresh(open());
+    assert.equal(calls.get, 2, 'the PR was read fresh before merging');
+    assert.equal(calls.merged.length, 1);
+    assert.equal(tracker.rows()[0].merge.note, 'Merged by auto-merge (rebase, checks failing)');
   });
 
   it('merges nothing while the repo is a dry run, or the PR is held', async () => {

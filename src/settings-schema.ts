@@ -81,6 +81,9 @@ export const RepoSchema = z.object({
       excludeBranches: z.array(z.string().trim().min(1)).default(['main', 'dev']),
       // How long to wait after the approval, so there is time to hold it from the dashboard.
       delayMin: int(0, 1440).default(10),
+      // Merge while checks GitHub doesn't require are failing or still running.
+      // Required checks still block because GitHub refuses those merges.
+      ignoreFailingChecks: z.boolean().default(false),
       // Delete the PR's branch after merging, when it's in the same repo.
       deleteBranch: z.boolean().default(false),
     })
@@ -96,6 +99,9 @@ export const RepoSchema = z.object({
       excludeBranches: z.array(z.string().trim().min(1)).default(['main', 'dev']),
       // How long to wait after the latest approval, so there is time to hold it.
       delayMin: int(0, 1440).default(5),
+      // Merge while checks GitHub doesn't require are failing or still running.
+      // Required checks still block because GitHub refuses those merges.
+      ignoreFailingChecks: z.boolean().default(false),
     })
     .prefault({}),
   // Record new issues and conversation comments that mention you, so you can see what was asked.

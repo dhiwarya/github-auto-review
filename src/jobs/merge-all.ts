@@ -56,7 +56,6 @@ const RETRY_FAILED_MS = 30 * 60_000;
 const FETCH_FAILED_MS = 10 * 60_000;
 // Merged PRs stay on the page this long.
 const SHOW_MERGED_DAYS = 30;
-const MERGEABLE = new Set(['clean', 'has_hooks']);
 
 const list = (json: string): string[] => {
   try {
@@ -159,9 +158,13 @@ export function mergeAllPlan(r: MergeAllRecord, s: Pick<RepoSettings, 'dryRun' |
       return plan('waiting', 'Updating the branch', null, 'update');
     case 'draft': return plan('none', 'The PR is a draft');
     case 'blocked': return plan('waiting', 'Waiting for required checks or reviews');
-    case 'unstable': return plan('waiting', 'Some checks are failing or still running');
+    case 'unstable':
+      if (!s.mergeAll.ignoreFailingChecks) return plan('waiting', 'Some checks are failing or still running');
+      break;
+    case 'clean':
+    case 'has_hooks': break;
+    default: return plan('waiting', 'Waiting for GitHub to say it can merge');
   }
-  if (!MERGEABLE.has(r.mergeable_state ?? '')) return plan('waiting', 'Waiting for GitHub to say it can merge');
   return plan('waiting', 'Merging', null, 'merge');
 }
 
@@ -356,7 +359,7 @@ export class MergeAll {
       this.fail(row, `Merge failed: ${refusal(err)}`);
       return true;
     }
-    const note = `Merged by auto-merge (${method})`;
+    const note = `Merged by auto-merge (${method}${row.mergeable_state === 'unstable' ? ', checks failing' : ''})`;
     this.db.run(
       `UPDATE merge_all_prs SET state = 'merged', merged_at = ?, merged_by = ?, merged_by_app = 1, note = ?, failed_sha = NULL, failed_at = NULL
        WHERE repo = ? AND number = ?`,

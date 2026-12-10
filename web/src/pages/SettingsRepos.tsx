@@ -299,6 +299,12 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
               <NumberInput value={repo.merge.delayMin} min={0} max={1440} suffix="minutes" onChange={(v) => set((r) => void (r.merge.delayMin = v))} />
             </Field>
             <Toggle
+              checked={repo.merge.ignoreFailingChecks}
+              onChange={(v) => set((r) => void (r.merge.ignoreFailingChecks = v))}
+              label="Merge even if checks fail"
+              hint="Merges while checks GitHub doesn't require are failing or still running. Checks GitHub requires still block the merge."
+            />
+            <Toggle
               checked={repo.merge.deleteBranch}
               onChange={(v) => set((r) => void (r.merge.deleteBranch = v))}
               label="Delete the branch after merging"
@@ -341,6 +347,12 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
             <Field label="Wait after the approval" hint="Time to hold it from the Auto-merge page. Counts from the latest approval." error={err('mergeAll.delayMin')}>
               <NumberInput value={repo.mergeAll.delayMin} min={0} max={1440} suffix="minutes" onChange={(v) => set((r) => void (r.mergeAll.delayMin = v))} />
             </Field>
+            <Toggle
+              checked={repo.mergeAll.ignoreFailingChecks}
+              onChange={(v) => set((r) => void (r.mergeAll.ignoreFailingChecks = v))}
+              label="Merge even if checks fail"
+              hint="Merges while checks GitHub doesn't require are failing or still running. Checks GitHub requires still block the merge."
+            />
             <p className="small muted">The GitHub login needs write access to update branches and merge.</p>
           </>
         )}
