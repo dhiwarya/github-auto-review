@@ -13,6 +13,7 @@ import { Worker } from './jobs/worker.ts';
 import { Router } from './llm/router.ts';
 import { ReviewPipeline } from './review/pipeline.ts';
 import { startServer } from './server/app.ts';
+import { viewerConfig } from './server/viewer-config.ts';
 import { SettingsStore } from './settings.ts';
 
 try {
@@ -48,7 +49,19 @@ const prs = new PrTracker(gh, cfg, db);
 const questions = new QuestionWatcher(gh, cfg, db);
 const mergeAll = new MergeAll(gh, cfg, db);
 const poller = new Poller(gh, cfg, db, worker, sync, undefined, prs, questions, mergeAll);
-const app = await startServer({ cfg, host, allowedHosts, port, db, gh, router, worker, poller, pipeline, context, cache, prs, questions, mergeAll });
+const deps = { cfg, host, allowedHosts, port, db, gh, router, worker, poller, pipeline, context, cache, prs, questions, mergeAll };
+const app = await startServer(deps);
+let viewerApp: Awaited<ReturnType<typeof startServer>> | undefined;
+try {
+  const config = viewerConfig(process.env);
+  if (config) {
+    const { port: viewerPort, ...viewer } = config;
+    viewerApp = await startServer({ ...deps, port: viewerPort }, undefined, { viewer });
+    console.log(`  viewer dashboard: listening on port ${viewerPort}`);
+  }
+} catch (err) {
+  console.error(`[viewer] dashboard disabled: ${err instanceof Error ? err.message : 'startup failed'}`);
+}
 
 worker.start();
 poller.start();
@@ -74,7 +87,7 @@ async function shutdown() {
   }, 5000).unref();
   poller.stop();
   worker.stop();
-  await app.close();
+  await Promise.all([app.close(), viewerApp?.close()]);
   db.sql.close();
   process.exit(0);
 }

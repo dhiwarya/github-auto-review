@@ -28,15 +28,29 @@ services:
     environment:
       HOST: 0.0.0.0
       PORT: ${PORT:-4477}
+      VIEWER_PORT: ${VIEWER_PORT-}
       DATA_DIR: /app/data
       TZ: ${TZ:-UTC}
-    # Only this machine can open the dashboard.
+    # Publish the admin dashboard on host loopback.
     ports:
       - "127.0.0.1:${PORT:-4477}:${PORT:-4477}"
     volumes:
       - ./data:/app/data
       - claude:/home/node/.claude
       - codex:/home/node/.codex
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.0
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    env_file:
+      - path: .env.tunnel
+        required: false
+    profiles: ["tunnel"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
 volumes:
   claude:

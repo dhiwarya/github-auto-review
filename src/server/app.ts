@@ -21,7 +21,8 @@ import type { QuestionWatcher } from '../jobs/questions.ts';
 import type { Worker } from '../jobs/worker.ts';
 import type { Router } from '../llm/router.ts';
 import { PostRefused, type ReviewPipeline } from '../review/pipeline.ts';
-import { REVIEW_TYPES, type HistoryPage, type Job, type JobDetail, type JobState, type LeaderboardKind, type Overview, type PrRereviewResult, type StreamMessage } from '../types.ts';
+import { REVIEW_TYPES, type DashboardIdentity, type HistoryPage, type Job, type JobDetail, type JobState, type LeaderboardKind, type Overview, type PrRereviewResult, type StreamMessage, type ViewerOverview } from '../types.ts';
+import { createAccessVerifier } from './access.ts';
 import { leaderboard } from './leaderboard.ts';
 import { usageSummary } from './usage.ts';
 
@@ -45,6 +46,10 @@ interface Deps {
   mergeAll?: MergeAll;
 }
 
+interface ServerOptions {
+  viewer?: { hosts: string[]; teamDomain: string; aud: string; fetchJwks?: typeof fetch };
+}
+
 // Uploaded context: markdown and plain text, up to 20 MB and 3,000 files at a time.
 const UPLOAD_BYTES = 20 * 1024 * 1024;
 const UPLOAD_FILES = 3000;
@@ -53,6 +58,8 @@ const UPLOADABLE = /\.(md|mdx|markdown|txt)$/i;
 const WEB_DIST = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../web/dist');
 const brotliAsync = promisify(brotliCompress);
 const gzipAsync = promisify(gzip);
+const viewerBlockedPath = /^\/api\/(?:(?:settings|context|steps)(?:\/|$)|jobs\/[^/]+\/post(?:\/|$))/;
+const viewerCacheControl = 'private, no-store';
 
 function acceptedCompression(header: string): 'br' | 'gzip' | undefined {
   const accepted = new Map<string, boolean>();
@@ -92,6 +99,19 @@ export function overview({ cfg, db, gh, router, worker, poller }: Deps): Overvie
   };
 }
 
+function viewerOverview({ me, repos, needs_setup, counts, last_poll_at, last_poll_error, paused_reason, github }: Overview): ViewerOverview {
+  return {
+    me,
+    repos: repos.map(({ repo, enabled, dryRun }) => ({ repo, enabled, dryRun })),
+    needs_setup,
+    counts,
+    last_poll_at,
+    last_poll_error: last_poll_error ? 'Last check failed' : null,
+    paused_reason: paused_reason ? 'Reviews are paused' : null,
+    github: { paused_until: github.paused_until },
+  };
+}
+
 // "https://github.com/owner/repo/pull/12" or "owner/repo#12"
 function parsePrRef(input: string): { repo: string; number: number } | null {
   const url = /github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/.exec(input);
@@ -100,22 +120,47 @@ function parsePrRef(input: string): { repo: string; number: number } | null {
   return short ? { repo: short[1], number: Number(short[2]) } : null;
 }
 
-export async function createServer(deps: Deps, webDist = WEB_DIST) {
+export async function createServer(deps: Deps, webDist = WEB_DIST, { viewer }: ServerOptions = {}) {
   const { cfg, db, gh, worker, poller } = deps;
   // The dashboard holds a live-updates connection open; closing must not wait for it.
   const app = Fastify({ logger: false, forceCloseConnections: true });
-  const allowed = new Set(['127.0.0.1', 'localhost', '[::1]', ...deps.allowedHosts.map((h) => h.toLowerCase())]);
+  if (viewer) {
+    const allowed = new Set(viewer.hosts.map((host) => host.toLowerCase()));
+    const verifyAccess = createAccessVerifier(viewer.teamDomain, viewer.aud, viewer.fetchJwks);
+    app.decorateRequest('viewerEmail', null);
+    app.addHook('onRequest', async (req, reply) => {
+      const hostname = (req.headers.host ?? '').replace(/:\d+$/, '').toLowerCase();
+      if (!allowed.has(hostname)) return reply.code(403).send({ error: 'forbidden host' });
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return reply.header('allow', 'GET, HEAD').code(405).send({ error: 'This dashboard is read-only' });
+      }
 
-  // The dashboard is for this machine (plus any ALLOWED_HOSTS) only. Checking Host blocks DNS-rebinding pages (on any
-  // port, since Docker can publish it on another one), and requiring a custom header on
-  // writes blocks other websites from posting to the API.
-  app.addHook('onRequest', async (req, reply) => {
-    const hostname = (req.headers.host ?? '').replace(/:\d+$/, '').toLowerCase();
-    if (!allowed.has(hostname)) return reply.code(403).send({ error: 'forbidden host' });
-    if (req.method !== 'GET' && req.headers['x-auto-reviewer'] !== '1') return reply.code(403).send({ error: 'missing header' });
-  });
+      const rawPath = req.url.startsWith('/') ? req.url.split(/[?#]/, 1)[0] : URL.parse(req.url)?.pathname ?? '';
+      if (viewerBlockedPath.test(req.routeOptions.url ?? '') || viewerBlockedPath.test(decodeURI(rawPath))) {
+        return reply.code(404).send({ error: 'not found' });
+      }
+
+      const assertion = req.headers['cf-access-jwt-assertion'];
+      const cookie = req.headers.cookie?.match(/(?:^|;\s*)CF_Authorization=([^;]*)/)?.[1];
+      const email = await verifyAccess(assertion === undefined ? cookie : typeof assertion === 'string' ? assertion : undefined);
+      if (!email) return reply.code(403).send({ error: 'Sign in through the dashboard address' });
+      req.setDecorator('viewerEmail', email);
+    });
+  } else {
+    const allowed = new Set(['127.0.0.1', 'localhost', '[::1]', ...deps.allowedHosts.map((h) => h.toLowerCase())]);
+
+    // The dashboard is for this machine (plus any ALLOWED_HOSTS) only. Checking Host blocks DNS-rebinding pages (on any
+    // port, since Docker can publish it on another one), and requiring a custom header on
+    // writes blocks other websites from posting to the API.
+    app.addHook('onRequest', async (req, reply) => {
+      const hostname = (req.headers.host ?? '').replace(/:\d+$/, '').toLowerCase();
+      if (!allowed.has(hostname)) return reply.code(403).send({ error: 'forbidden host' });
+      if (req.method !== 'GET' && req.headers['x-auto-reviewer'] !== '1') return reply.code(403).send({ error: 'missing header' });
+    });
+  }
 
   app.addHook('onSend', async (req, reply, payload) => {
+    if (viewer) reply.header('cache-control', viewerCacheControl);
     if (!req.url.startsWith('/api/') || req.url.split('?', 1)[0] === '/api/stream') return payload;
     if (typeof payload !== 'string' && !Buffer.isBuffer(payload)) return payload;
     if (Buffer.byteLength(payload) < 1024 || reply.hasHeader('content-encoding')) return payload;
@@ -136,7 +181,11 @@ export async function createServer(deps: Deps, webDist = WEB_DIST) {
     return compressed;
   });
 
-  app.get('/api/overview', async () => overview(deps));
+  const dashboardOverview = () => viewer ? viewerOverview(overview(deps)) : overview(deps);
+  app.get('/api/overview', async () => dashboardOverview());
+  app.get('/api/me', async (req): Promise<DashboardIdentity> => viewer
+    ? { viewer: true, email: req.getDecorator<string>('viewerEmail') }
+    : { viewer: false });
 
   // Lists leave out the long text (the review, its policy and report); a job's page loads it.
   const light = (j: Job): Job => {
@@ -164,13 +213,14 @@ export async function createServer(deps: Deps, webDist = WEB_DIST) {
   app.get<{ Params: { id: string } }>('/api/jobs/:id', async (req, reply) => {
     const job = db.job(Number(req.params.id));
     if (!job) return reply.code(404).send({ error: 'not found' });
+    const steps = db.steps(job.id);
     return {
       job: db.withCounts(job),
       findings: db.findings(job.id),
       events: db.events(job.id),
       runs: db.runs(job.id),
       evidence: db.evidence(job.id),
-      steps: db.steps(job.id),
+      steps: viewer ? steps.map((step) => ({ ...step, detail_chars: 0 })) : steps,
     } satisfies JobDetail;
   });
 
@@ -367,7 +417,9 @@ export async function createServer(deps: Deps, webDist = WEB_DIST) {
 
   // Live updates: job changes as they happen, overview at most a few times a second.
   app.get('/api/stream', (req, reply) => {
-    reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+    const headers = { 'content-type': 'text/event-stream', 'cache-control': viewer ? viewerCacheControl : 'no-cache' };
+    if (viewer && req.method === 'HEAD') return reply.headers(headers).send();
+    reply.raw.writeHead(200, { ...headers, connection: 'keep-alive' });
     const send = (msg: StreamMessage) => reply.raw.write(`data: ${JSON.stringify(msg)}\n\n`);
     let pending: NodeJS.Timeout | null = null;
     const onJob = (msg: StreamMessage) => {
@@ -378,14 +430,15 @@ export async function createServer(deps: Deps, webDist = WEB_DIST) {
       if (pending) return;
       pending = setTimeout(() => {
         pending = null;
-        send({ type: 'overview', overview: overview(deps) });
+        send({ type: 'overview', overview: dashboardOverview() });
       }, 300);
     };
     bus.on('message', onJob);
     bus.on('overview', onOverview);
     const heartbeat = setInterval(() => reply.raw.write(': ping\n\n'), 25_000);
-    send({ type: 'overview', overview: overview(deps) });
-    req.raw.on('close', () => {
+    send({ type: 'overview', overview: dashboardOverview() });
+    const connection = viewer ? reply.raw : req.raw;
+    connection.on('close', () => {
       bus.off('message', onJob);
       bus.off('overview', onOverview);
       clearInterval(heartbeat);
@@ -413,8 +466,8 @@ export async function createServer(deps: Deps, webDist = WEB_DIST) {
   return app;
 }
 
-export async function startServer(deps: Deps, webDist = WEB_DIST) {
-  const app = await createServer(deps, webDist);
+export async function startServer(deps: Deps, webDist = WEB_DIST, options?: ServerOptions) {
+  const app = await createServer(deps, webDist, options);
   // Loopback only, as the dashboard controls what gets posted to GitHub as you. In Docker it
   // listens on all of the container's interfaces and the port is published on the host's
   // loopback only.

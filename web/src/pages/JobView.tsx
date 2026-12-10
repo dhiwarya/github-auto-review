@@ -233,7 +233,7 @@ function PostPanel({ job, onClose }: { job: Job; onClose: () => void }) {
   );
 }
 
-export function JobView({ id }: { id: number }) {
+export function JobView({ id, viewer }: { id: number; viewer: boolean }) {
   useTick(5000);
   const [detail, setDetail] = useState<JobDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -352,8 +352,8 @@ export function JobView({ id }: { id: number }) {
         {job.state === 'skipped' && <div className="small muted">{job.skip_reason}</div>}
 
         <div className="actions">
-          {!active && <button className="btn btn-ghost" onClick={() => postJson<{ id: number }>(`/api/jobs/${id}/full-review`).then((j) => { window.location.hash = `#/jobs/${j.id}`; }).catch((e) => setRecheckError(String(e.message ?? e)))} title="Review the entire current PR using the current profile and fresh budgets">Full PR review</button>}
-          {!job.review_id && !active && job.review_body && ((job.dry_run === 1 && job.state === 'done' && job.review_state === 'DRY_RUN') || (job.review_report && ['failed', 'cancelled'].includes(job.state))) && !showPost && (
+          {!viewer && !active && <button className="btn btn-ghost" onClick={() => postJson<{ id: number }>(`/api/jobs/${id}/full-review`).then((j) => { window.location.hash = `#/jobs/${j.id}`; }).catch((e) => setRecheckError(String(e.message ?? e)))} title="Review the entire current PR using the current profile and fresh budgets">Full PR review</button>}
+          {!viewer && !job.review_id && !active && job.review_body && ((job.dry_run === 1 && job.state === 'done' && job.review_state === 'DRY_RUN') || (job.review_report && ['failed', 'cancelled'].includes(job.state))) && !showPost && (
             <button className="btn" onClick={() => setShowPost(true)}>
               Post to GitHub…
             </button>
@@ -368,31 +368,31 @@ export function JobView({ id }: { id: number }) {
               {showPreview ? 'Hide' : 'Show'} review text
             </button>
           )}
-          {canRetry && (
+          {!viewer && canRetry && (
             <button className="btn btn-ghost" onClick={() => postJson(`/api/jobs/${id}/retry`)}>
               Retry
             </button>
           )}
-          {job.state === 'done' && (
+          {!viewer && job.state === 'done' && (
             <button className="btn btn-ghost" onClick={recheck} title="Re-check the open findings on this commit, as if the review was requested again">
               Re-check
             </button>
           )}
-          {active && (
+          {!viewer && active && (
             <button className="btn btn-ghost btn-danger" onClick={() => postJson(`/api/jobs/${id}/cancel`)}>
               Cancel
             </button>
           )}
         </div>
-        {job.mode === 'draft' && job.review_state === 'PENDING' && (
+        {!viewer && job.mode === 'draft' && job.review_state === 'PENDING' && (
           <p className="small muted">
             The draft is only visible to you. Edit or delete comments in the Files changed tab, then submit it. This page
             learns what you kept for the leaderboard.
           </p>
         )}
-        {showPost && <PostPanel job={job} onClose={() => setShowPost(false)} />}
+        {!viewer && showPost && <PostPanel job={job} onClose={() => setShowPost(false)} />}
         {job.dry_run === 1 && job.state === 'done' && job.review_state === 'DRY_RUN' && !showPost && (
-          <p className="small muted">This was a dry run, so nothing was posted. You can post it now as a draft or a published review.</p>
+          <p className="small muted">This was a dry run, so nothing was posted.{!viewer && ' You can post it now as a draft or a published review.'}</p>
         )}
         {showPreview && job.review_body && <pre className="preview">{job.review_body}</pre>}
       </section>

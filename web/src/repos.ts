@@ -15,4 +15,4 @@ export function entryFor<T extends { repo: string }>(repos: T[], repo: string): 
   return repos.find((r) => r.repo.toLowerCase() === name) ?? repos.find((r) => isPattern(r.repo) && matchesRepo(r.repo, repo));
 }
 
-export const reviewedRepos = (repos: RepoSummary[] | undefined) => (repos ?? []).filter((r) => r.enabled);
+export const reviewedRepos = <T extends Pick<RepoSummary, 'enabled'>>(repos: T[] | undefined) => (repos ?? []).filter((r) => r.enabled);

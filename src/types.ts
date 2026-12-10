@@ -1,5 +1,7 @@
 // Types shared by the server and the dashboard.
 
+export type DashboardIdentity = { viewer: false } | { viewer: true; email: string };
+
 export type Provider = 'claude' | 'codex';
 export type ReviewMode = 'draft' | 'publish';
 // The kinds of review a job can run. Each is its own model run ("main" is the code review).
@@ -368,6 +370,11 @@ export interface Overview {
   github: GitHubStatus;
 }
 
+export interface ViewerOverview extends Pick<Overview, 'me' | 'needs_setup' | 'counts' | 'last_poll_at' | 'last_poll_error' | 'paused_reason'> {
+  repos: Pick<RepoSummary, 'repo' | 'enabled' | 'dryRun'>[];
+  github: Pick<GitHubStatus, 'paused_until'>;
+}
+
 export interface JobDetail {
   job: Job;
   findings: Finding[];
@@ -524,7 +531,7 @@ export type StreamMessage =
   | { type: 'questions' }
   | { type: 'job'; job: Job }
   | { type: 'steps'; jobId: number } // a model run of this job did something
-  | { type: 'overview'; overview: Overview };
+  | { type: 'overview'; overview: Overview | ViewerOverview };
 
 // What posting a dry-run review would do, checked against the PR as it is now.
 export interface PostPreview {

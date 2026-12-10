@@ -6,7 +6,7 @@ import path from 'node:path';
 // The review agents can read files and, in Docker, the app's environment, so a PR that
 // manipulates one could try to slip a token into its output.
 
-const ENV_KEYS = ['GITHUB_TOKEN', 'GH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CODEX_ACCESS_TOKEN'];
+const ENV_KEYS = ['GITHUB_TOKEN', 'GH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CODEX_ACCESS_TOKEN', 'TUNNEL_TOKEN'];
 const MIN_LENGTH = 16;
 
 // String values under token-like keys in a CLI's credentials file.

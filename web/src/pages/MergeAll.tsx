@@ -71,7 +71,7 @@ function Approvals({ p }: { p: MergeAllRow }) {
   );
 }
 
-function Status({ p, onChange }: { p: MergeAllRow; onChange: () => void }) {
+function Status({ p, onChange, viewer }: { p: MergeAllRow; onChange: () => void; viewer: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { status, note, at } = p.merge;
@@ -94,17 +94,17 @@ function Status({ p, onChange }: { p: MergeAllRow; onChange: () => void }) {
   return (
     <div className="automerge">
       {text && <span className={`small ${status === 'failed' ? 'error' : status === 'waiting' ? '' : 'muted'}`}>{text}</span>}
-      {status === 'held' && (
+      {!viewer && status === 'held' && (
         <button className="btn btn-ghost btn-small" disabled={busy} onClick={() => toggle(false)}>
           Resume
         </button>
       )}
-      {status === 'failed' && (
+      {!viewer && status === 'failed' && (
         <button className="btn btn-ghost btn-small" disabled={busy} onClick={() => toggle(false)}>
           Retry now
         </button>
       )}
-      {canHold && (
+      {!viewer && canHold && (
         <button className="btn btn-ghost btn-small" disabled={busy} onClick={() => toggle(true)} title="Don't update or merge this PR until you resume it">
           Hold
         </button>
@@ -114,7 +114,7 @@ function Status({ p, onChange }: { p: MergeAllRow; onChange: () => void }) {
   );
 }
 
-export function MergeAllPage() {
+export function MergeAllPage({ viewer }: { viewer: boolean }) {
   useTick();
   const { repos, prs, loaded, error, reload } = useMergeAll();
   const [filter, setFilter] = useState<Filter>(savedFilter);
@@ -140,7 +140,7 @@ export function MergeAllPage() {
         <h2>Auto-merge for every PR</h2>
         <p className="small muted">
           Merges any open PR, whoever reviewed it, once more than half of its reviewers approved and nobody's latest review asks for changes. A branch that is
-          behind its base is updated first. It never comments, reviews or labels anything on the PR. Hold a PR here to stop it.
+          behind its base is updated first. It never comments, reviews or labels anything on the PR.{!viewer && ' Hold a PR here to stop it.'}
         </p>
         {repos.length > 0 && (
           <ul className="small plain-list">
@@ -149,9 +149,11 @@ export function MergeAllPage() {
             ))}
           </ul>
         )}
-        <p className="small muted">
-          Change it per repo in <a href="#/settings">Settings</a>, under "Merge approved PRs (all PRs)".
-        </p>
+        {!viewer && (
+          <p className="small muted">
+            Change it per repo in <a href="#/settings">Settings</a>, under "Merge approved PRs (all PRs)".
+          </p>
+        )}
       </section>
 
       <section id="merge-all-prs">
@@ -192,7 +194,7 @@ export function MergeAllPage() {
                       <Approvals p={p} />
                     </td>
                     <td>
-                      <Status p={p} onChange={reload} />
+                      <Status p={p} onChange={reload} viewer={viewer} />
                     </td>
                     <td className="muted nowrap">{timeAgo(p.checkedAt)}</td>
                   </tr>
@@ -205,7 +207,7 @@ export function MergeAllPage() {
             {!loaded
               ? 'Loading…'
               : !anyOn
-                ? 'Switched off for every repo. Turn on "Merge approved PRs (all PRs)" for a repo in Settings.'
+                ? `Switched off for every repo.${viewer ? '' : ' Turn on "Merge approved PRs (all PRs)" for a repo in Settings.'}`
                 : filter === 'approved'
                   ? 'No open PR has enough approvals right now.'
                   : 'No pull requests match.'}

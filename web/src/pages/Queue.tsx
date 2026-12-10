@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { REVIEW_TYPES, type Job, type Overview, type PrRereviewResult, type PrRow, type RepoSummary, type ReviewType } from '../../../src/types.ts';
+import { REVIEW_TYPES, type Job, type Overview, type PrRereviewResult, type PrRow, type RepoSummary, type ReviewType, type ViewerOverview } from '../../../src/types.ts';
 import { postJson, useHistory, useJobs, useLiveReload, useStream, useTick } from '../api.ts';
 import { entryFor } from '../repos.ts';
 import { clockTime, Pager, Progress, scrollToSection, SeverityCounts, StateBadge, timeAgo } from '../ui.tsx';
@@ -125,7 +125,7 @@ async function rereview(prs: PrRow[]) {
   return { results };
 }
 
-function Rereview({ p, onChange }: { p: PrRow; onChange: () => Promise<void> }) {
+function Rereview({ p, onChange, viewer }: { p: PrRow; onChange: () => Promise<void>; viewer: boolean }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<Pick<PrRereviewResult, 'status' | 'jobId' | 'message'> | null>(null);
   const submit = async () => {
@@ -147,7 +147,7 @@ function Rereview({ p, onChange }: { p: PrRow; onChange: () => Promise<void> }) 
         <a className="small" href={`#/jobs/${p.activeJobId}`}>
           {result?.jobId === p.activeJobId ? result.message : 'Reviewing…'}
         </a>
-      ) : (
+      ) : !viewer && (
         <button type="button" className="btn btn-ghost btn-small nowrap" disabled={busy} onClick={submit}>
           {busy ? 'Queuing…' : 'Re-review'}
         </button>
@@ -161,7 +161,7 @@ function Rereview({ p, onChange }: { p: PrRow; onChange: () => Promise<void> }) 
   );
 }
 
-export function QueuePage({ overview }: { overview: Overview | null }) {
+export function QueuePage({ overview, viewer }: { overview: Overview | ViewerOverview | null; viewer: boolean }) {
   useTick();
   const { jobs, loaded } = useJobs();
   const active = jobs
@@ -187,6 +187,7 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
   const [approvedPage, setApprovedPage] = useState(1);
   const currentApprovedPage = Math.min(approvedPage, Math.max(1, Math.ceil(approved.length / PAGE_SIZE)));
   const shownApproved = approved.slice((currentApprovedPage - 1) * PAGE_SIZE, currentApprovedPage * PAGE_SIZE);
+  const showRereview = !viewer || shownApproved.some((p) => p.reviewOutdated && p.activeJobId !== null);
   const outdated = approved.filter((p) => p.reviewOutdated && p.activeJobId === null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchSummary, setBatchSummary] = useState('');
@@ -277,7 +278,7 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
             {loaded ? `Nothing to review. Watching GitHub for PRs that request @${overview?.me ?? 'you'}.` : 'Loading…'}
           </p>
         )}
-        <ReviewNow repos={overview?.repos ?? []} />
+        {!viewer && <ReviewNow repos={overview && 'settings' in overview ? overview.repos : []} />}
       </section>
 
       <section id="history">
@@ -335,9 +336,11 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
                 ]}
               />
             )}
-            <button type="button" className="btn btn-ghost btn-small push" disabled={!outdated.length || batchBusy} aria-busy={batchBusy} onClick={rereviewAll}>
-              Re-review outdated ({outdated.length})
-            </button>
+            {!viewer && (
+              <button type="button" className="btn btn-ghost btn-small push" disabled={!outdated.length || batchBusy} aria-busy={batchBusy} onClick={rereviewAll}>
+                Re-review outdated ({outdated.length})
+              </button>
+            )}
           </div>
           <div role="status" className="small muted rereview-summary">{batchSummary}</div>
           {shownApproved.length ? (
@@ -350,7 +353,7 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
                     <th>Approved</th>
                     <th>Why not merged</th>
                     <th>Findings</th>
-                    <th className="rereview-cell">Re-review</th>
+                    {showRereview && <th className="rereview-cell">{viewer ? 'Follow-up' : 'Re-review'}</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -375,15 +378,17 @@ export function QueuePage({ overview }: { overview: Overview | null }) {
                         {p.merge.status === 'off' && !p.merge.note ? (
                           <span className="muted small">Auto-merge off: merge it on GitHub</span>
                         ) : (
-                          <AutoMerge p={p} onChange={reload} />
+                          <AutoMerge p={p} onChange={reload} viewer={viewer} />
                         )}
                       </td>
                       <td>
                         <SeverityCounts counts={p.job.counts} />
                       </td>
-                      <td className="rereview-cell">
-                        {p.reviewOutdated && <Rereview p={p} onChange={reload} />}
-                      </td>
+                      {showRereview && (
+                        <td className="rereview-cell">
+                          {p.reviewOutdated && <Rereview p={p} onChange={reload} viewer={viewer} />}
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>

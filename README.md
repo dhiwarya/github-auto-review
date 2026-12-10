@@ -240,8 +240,8 @@ Add branch names or patterns such as `dev` or `unit/*` to **Never update branche
 - **Throwaway checkouts.** Each review gets its own worktree of the PR head in a temp folder, made from the local repo copy, with symlinks disabled. It's deleted afterwards. Your GitHub token is passed to git through the environment and never written into the local copy.
 - **Approves only under strict rules, and requests changes only from a re-check.** Draft mode posts a pending review. Publish mode approves when the rules in [Confidence and approval](#confidence-and-approval) allow it, requests changes when a [re-check](#reviewing-again) finds a blocker or major still open, and posts a comment review otherwise. Text in a PR can't raise the confidence: the hard rules are checked by the app, not the model.
 - **Merges only when you turn it on.** [Auto-merge](#auto-merge) is off for every repo until you switch it on, merges only the commit you approved, and waits for GitHub's own checks and branch rules. [Merging every approved PR](#merging-every-approved-pr) is a separate switch, also off, and never writes anything on a PR except a branch update and the merge.
-- **Local dashboard.** It listens on `127.0.0.1` only, rejects foreign `Host` headers (DNS rebinding), and requires a custom header on every write (CSRF).
-- **Subscription terms.** It drives the official `claude` and `codex` CLIs with your own logins, for your own review queue. Don't share one instance with teammates. Each person should run their own.
+- **Admin dashboard.** It is exposed on `127.0.0.1` by default, rejects foreign `Host` headers (DNS rebinding), and requires a custom header on every write (CSRF).
+- **Subscription terms.** It drives the official `claude` and `codex` CLIs with your own logins, for your own review queue. Teammates can follow that queue through the [view-only dashboard](#share-a-view-only-dashboard).
 - **Company code.** These reviews send your repos' code to your personal Claude and ChatGPT accounts. Check that your employer allows it, and turn off model training in both accounts.
 
 ## Setup
@@ -329,6 +329,15 @@ To open the dashboard from your other devices over Tailscale, proxy it with Tail
 
 Codex runs each command in a read-only, offline sandbox, which needs Linux namespaces that Docker's default seccomp profile blocks. So `compose.yaml` turns seccomp off for this container, and in exchange drops every capability and blocks privilege escalation. On Linux hosts that restrict unprivileged user namespaces through AppArmor (Ubuntu 23.10 and later), also add `apparmor=unconfined` under `security_opt`.
 
+### Share a view-only dashboard
+
+The optional viewer lets teammates follow the review queue and see PR status and review results after signing in to Cloudflare Access. It verifies the Access token on each request and accepts only read requests. Docker keeps the viewer port on the Compose network. The admin dashboard stays on loopback and can still be reached through Tailscale Serve if you set that up.
+
+1. In `.env`, set `VIEWER_PORT` to an unused port different from `PORT` and `VIEWER_HOSTS` to the public hostname, for example `reviewer.example.com`. For more than one hostname, use a comma-separated list.
+2. In Cloudflare, create a tunnel and put its connector token in `TUNNEL_TOKEN` in `.env.tunnel`. Keep the token out of `.env` so it stays out of the app container where the review agents run. Add a public hostname to the tunnel with `http://auto-reviewer:<VIEWER_PORT>` as its origin, substituting the port you chose. Keep the public hostname as the origin request's Host header.
+3. Create a self-hosted Access application for that hostname, enable one-time PIN login, and add an Allow policy for your company's email domain. Copy the application's audience tag into `CF_ACCESS_AUD` and enter your team hostname, for example `myteam.cloudflareaccess.com`, in `CF_ACCESS_TEAM_DOMAIN`.
+4. Set `COMPOSE_PROFILES=tunnel` in `.env` and run `docker compose up -d --build`. Leave `VIEWER_PORT` empty to disable the viewer.
+
 ## Dashboard
 
 The browser caches dashboard files, and the server compresses larger files and JSON API responses so the dashboard loads quickly over a slow link.
@@ -347,7 +356,7 @@ The browser caches dashboard files, and the server compresses larger files and J
   - **Usage at API prices:** what the reviews' tokens would cost on the API, for the last 7, 30 or 90 days or all time: the total, the split between Claude and Codex, the cache hit rate, and cost per day as a chart or a table. Reviews run on your subscriptions, so this is an estimate for comparison. Claude runs use the Claude CLI's own estimate; Codex runs are priced from their tokens with the prices in `src/llm/pricing.ts`. Runs without token data, or with a model that has no known price, are left out and counted.
   - **Models:** keep rate per model and pass, refuted findings, findings with bad evidence, speed, failures, and average tool calls and tokens per run.
   - **Repos:** clean-PR rate, findings per PR, blockers, security findings, requirement gaps.
-  - **Authors:** the same metrics per author. They stay on your machine.
+  - **Authors:** the same metrics per author, calculated from your local review history.
 
   Authors and Repos also show the total model tokens their reviews used, counting every model run, including cancelled and failed reviews.
 
@@ -406,7 +415,7 @@ Settings come in two parts.
 | | Most nits per review | 5 |
 | Strict review budgets | Batches, model attempts and time per run | 16 batches, 64 attempts, 30 minutes |
 
-Two things are set in `.env` instead, because the app needs them before the dashboard exists: `PORT` (default 4477) and `DATA_DIR` (default `./data`).
+Set the admin `PORT` (default 4477) and `DATA_DIR` (default `./data`) in `.env` before starting the app. The optional [view-only dashboard](#share-a-view-only-dashboard) also uses `.env` for its listener and Cloudflare settings.
 
 Upgrading from a version with one set of settings for all repos: the first start turns them into one entry per repo you had listed, each with the values that applied to it, so reviews carry on as before. Repos on the old "never review" list become entries that are switched off.
 

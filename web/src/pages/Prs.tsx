@@ -77,7 +77,7 @@ function PrState({ p }: { p: PrRow }) {
   );
 }
 
-export function AutoMerge({ p, onChange }: { p: PrRow; onChange: () => void }) {
+export function AutoMerge({ p, onChange, viewer }: { p: PrRow; onChange: () => void; viewer: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { status, note, at } = p.merge;
@@ -100,17 +100,17 @@ export function AutoMerge({ p, onChange }: { p: PrRow; onChange: () => void }) {
   return (
     <div className="automerge" onClick={(e) => e.stopPropagation()}>
       {text && <span className={`small ${status === 'failed' ? 'error' : status === 'waiting' ? '' : 'muted'}`}>{text}</span>}
-      {status === 'held' && (
+      {!viewer && status === 'held' && (
         <button className="btn btn-ghost btn-small" disabled={busy} onClick={() => toggle(false)}>
           Resume
         </button>
       )}
-      {status === 'failed' && (
+      {!viewer && status === 'failed' && (
         <button className="btn btn-ghost btn-small" disabled={busy} onClick={() => toggle(false)}>
           Retry now
         </button>
       )}
-      {canHold && (
+      {!viewer && canHold && (
         <button className="btn btn-ghost btn-small" disabled={busy} onClick={() => toggle(true)} title="Don't merge this PR until you resume it">
           Hold
         </button>
@@ -120,7 +120,7 @@ export function AutoMerge({ p, onChange }: { p: PrRow; onChange: () => void }) {
   );
 }
 
-export function PrsPage() {
+export function PrsPage({ viewer }: { viewer: boolean }) {
   useTick();
   const { prs, loaded, error, reload } = usePrs();
   const [filter, setFilter] = useState<Filter>('all');
@@ -203,7 +203,7 @@ export function PrsPage() {
                     </td>
                     {anyMerge && (
                       <td>
-                        <AutoMerge p={p} onChange={reload} />
+                        <AutoMerge p={p} onChange={reload} viewer={viewer} />
                       </td>
                     )}
                     <td>

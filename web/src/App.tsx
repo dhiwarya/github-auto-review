@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import type { Overview, ProviderStatus } from '../../src/types.ts';
-import { postJson, useOverview, useTick } from './api.ts';
+import type { DashboardIdentity, Overview, ProviderStatus, ViewerOverview } from '../../src/types.ts';
+import { getJson, postJson, useOverview, useTick } from './api.ts';
 import { JobView } from './pages/JobView.tsx';
 import { LeaderboardPage } from './pages/Leaderboard.tsx';
 import { MergeAllPage } from './pages/MergeAll.tsx';
@@ -62,10 +62,12 @@ function Providers({ overview }: { overview: Overview }) {
   );
 }
 
-function Header({ overview, route }: { overview: Overview | null; route: string[] }) {
+function Header({ overview, route, identity }: { overview: Overview | ViewerOverview | null; route: string[]; identity: DashboardIdentity | null }) {
   useTick();
   const [polling, setPolling] = useState(false);
   const tab = route[0] ?? 'queue';
+  const admin = identity?.viewer === false;
+  const adminOverview = admin && overview && 'settings' in overview ? overview : null;
   const watched = reviewedRepos(overview?.repos);
   const dryRuns = watched.filter((r) => r.dryRun);
   const poll = async () => {
@@ -95,9 +97,11 @@ function Header({ overview, route }: { overview: Overview | null; route: string[
           <a className={tab === 'leaderboard' ? 'active' : ''} href="#/leaderboard/models">
             Leaderboard
           </a>
-          <a className={tab === 'settings' ? 'active' : ''} href="#/settings">
-            Settings
-          </a>
+          {admin && (
+            <a className={tab === 'settings' ? 'active' : ''} href="#/settings">
+              Settings
+            </a>
+          )}
         </nav>
         <div className="header-status">
           {overview?.me && (
@@ -106,17 +110,17 @@ function Header({ overview, route }: { overview: Overview | null; route: string[
               href={`https://github.com/${overview.me}`}
               target="_blank"
               rel="noreferrer"
-              title={`Reviewing PRs that request @${overview.me}. Login from ${overview.github_auth}.`}
+              title={`Reviewing PRs that request @${overview.me}.${adminOverview ? ` Login from ${adminOverview.github_auth}.` : ''}`}
             >
               <span className="dot" />@{overview.me}
             </a>
           )}
-          {overview && <Providers overview={overview} />}
+          {adminOverview && <Providers overview={adminOverview} />}
           <span
             className="muted small"
             title={
               overview?.last_poll_error ??
-              (overview ? `Watching ${overview.github.watching.length} repo(s). Last check: ${overview.github.last_cycle?.requests ?? 0} request(s), ${overview.github.last_cycle?.notModified ?? 0} free.` : undefined)
+              (adminOverview ? `Watching ${adminOverview.github.watching.length} repo(s). Last check: ${adminOverview.github.last_cycle?.requests ?? 0} request(s), ${adminOverview.github.last_cycle?.notModified ?? 0} free.` : undefined)
             }
           >
             {overview?.github.paused_until
@@ -125,22 +129,26 @@ function Header({ overview, route }: { overview: Overview | null; route: string[
                 ? '\u26A0\uFE0E Last check failed'
                 : `Checked ${timeAgo(overview?.last_poll_at)}`}
           </span>
-          <button className="btn btn-ghost btn-small" onClick={poll} disabled={polling}>
-            {polling ? 'Checking…' : 'Check now'}
-          </button>
+          {admin && (
+            <button className="btn btn-ghost btn-small" onClick={poll} disabled={polling}>
+              {polling ? 'Checking…' : 'Check now'}
+            </button>
+          )}
+          {identity?.viewer && <span className="muted small">View only · {identity.email}</span>}
           <ThemeToggle />
         </div>
       </div>
       {overview?.needs_setup ? (
         <div className="banner">
-          <strong>{overview.repos.length ? 'Every repository is switched off.' : 'No repositories yet.'}</strong> Nothing is reviewed until you{' '}
-          {overview.repos.length ? 'switch one on' : 'add the repos to review'}. <a href="#/settings">Open Settings</a>
+          <strong>{overview.repos.length ? 'Every repository is switched off.' : 'No repositories yet.'}</strong>{admin && (
+            <> Nothing is reviewed until you {overview.repos.length ? 'switch one on' : 'add the repos to review'}. <a href="#/settings">Open Settings</a></>
+          )}
         </div>
       ) : (
         dryRuns.length > 0 && (
           <div className="banner">
             <strong>Dry run{dryRuns.length === watched.length ? '' : ` for ${dryRuns.map((r) => r.repo).join(', ')}`}.</strong> {dryRuns.length === watched.length ? 'Reviews run' : 'Its reviews run'}, but nothing is
-            posted to GitHub and no labels change. Turn it off in <a href="#/settings">Settings</a> when the reviews look right.
+            posted to GitHub and no labels change.{admin && <> Turn it off in <a href="#/settings">Settings</a> when the reviews look right.</>}
           </div>
         )
       )}
@@ -152,16 +160,24 @@ function Header({ overview, route }: { overview: Overview | null; route: string[
 export function App() {
   const route = useHashRoute();
   const overview = useOverview();
+  const [identity, setIdentity] = useState<DashboardIdentity | null>(null);
+  const [identityError, setIdentityError] = useState('');
+  useEffect(() => {
+    getJson<DashboardIdentity>('/api/me').then(setIdentity).catch((err: Error) => setIdentityError(err.message));
+  }, []);
   let page;
-  if (route[0] === 'jobs' && route[1]) page = <JobView id={Number(route[1])} />;
-  else if (route[0] === 'prs') page = <PrsPage />;
-  else if (route[0] === 'merge') page = <MergeAllPage />;
+  if (!identity) page = identityError ? <p className="error">{identityError}</p> : <p className="empty">Loading…</p>;
+  else if (route[0] === 'jobs' && route[1]) page = <JobView id={Number(route[1])} viewer={identity.viewer} />;
+  else if (route[0] === 'prs') page = <PrsPage viewer={identity.viewer} />;
+  else if (route[0] === 'merge') page = <MergeAllPage viewer={identity.viewer} />;
   else if (route[0] === 'leaderboard') page = <LeaderboardPage kind={(route[1] as 'models' | 'repos' | 'authors') ?? 'models'} />;
-  else if (route[0] === 'settings') page = <SettingsPage overview={overview} tab={route[1] === 'app' ? 'app' : 'repos'} />;
-  else page = <QueuePage overview={overview} />;
+  else if (route[0] === 'settings') page = identity.viewer
+    ? <p className="empty">Not available in the view-only dashboard</p>
+    : <SettingsPage overview={overview && 'settings' in overview ? overview : null} tab={route[1] === 'app' ? 'app' : 'repos'} />;
+  else page = <QueuePage overview={overview} viewer={identity.viewer} />;
   return (
     <>
-      <Header overview={overview} route={route} />
+      <Header overview={overview} route={route} identity={identity} />
       <main className="main">{page}</main>
     </>
   );

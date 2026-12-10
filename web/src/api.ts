@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { HistoryPage, Job, Overview, StreamMessage } from '../../src/types.ts';
+import type { HistoryPage, Job, Overview, StreamMessage, ViewerOverview } from '../../src/types.ts';
 
 export async function getJson<T>(path: string): Promise<T> {
   const res = await fetch(path);
@@ -126,9 +126,9 @@ export function useLiveReload(load: () => void, { minGapMs }: { minGapMs: number
   return trigger;
 }
 
-export function useOverview(): Overview | null {
-  const [overview, setOverview] = useState<Overview | null>(null);
-  const load = () => getJson<Overview>('/api/overview').then(setOverview).catch(() => {});
+export function useOverview(): Overview | ViewerOverview | null {
+  const [overview, setOverview] = useState<Overview | ViewerOverview | null>(null);
+  const load = () => getJson<Overview | ViewerOverview>('/api/overview').then(setOverview).catch(() => {});
   useEffect(() => void load(), []);
   useResync(load);
   useStream((m) => m.type === 'overview' && setOverview(m.overview));

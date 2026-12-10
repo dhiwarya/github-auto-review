@@ -3,3 +3,4 @@ web/dist/
 data/
 reviewer.config*.json
 .env
+.env.tunnel
