@@ -285,6 +285,7 @@ export class Db {
       ['jobs', 'scope_job', 'TEXT'],
       ['jobs', 'left_out', 'TEXT'],
       ['findings', 'resolved_as', 'TEXT'],
+      ['findings', 'late', 'INTEGER NOT NULL DEFAULT 0'],
       ['pull_requests', 'threads_resolved_sha', 'TEXT'],
     ];
     for (const [table, column, type] of added) {
@@ -361,10 +362,10 @@ export class Db {
   insertFinding(f: Omit<Finding, 'id' | 'created_at' | 'resolved_by_job' | 'posted_body'>): Finding {
     const res = this.run(
       `INSERT INTO findings (job_id, pass, model, model_id, category, severity, original_severity, confidence, file, line, title,
-         evidence, problem, suggestion, verification, verified_by, verify_reason, status, drop_reason, comment_id, outcome, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         evidence, problem, suggestion, verification, verified_by, verify_reason, status, drop_reason, late, comment_id, outcome, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       f.job_id, f.pass, f.model, f.model_id, f.category, f.severity, f.original_severity, f.confidence, f.file, f.line, f.title,
-      f.evidence, f.problem, f.suggestion, f.verification, f.verified_by, f.verify_reason, f.status, f.drop_reason,
+      f.evidence, f.problem, f.suggestion, f.verification, f.verified_by, f.verify_reason, f.status, f.drop_reason, f.late ?? 0,
       f.comment_id, f.outcome, nowIso(),
     );
     return this.get<Finding>('SELECT * FROM findings WHERE id = ?', Number(res.lastInsertRowid))!;

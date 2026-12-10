@@ -10,19 +10,19 @@ import type { Checkout, RepoCache } from '../git/mirror.ts';
 import { parsePatch } from '../github/diff.ts';
 import type { GitHub } from '../github/client.ts';
 import { removeLabel, showLabel } from '../github/labels.ts';
-import { getLinkedRefs, getPr, listDiscussion, listPrFiles, type PrComment, type PrInfo } from '../github/prs.ts';
+import { compareCommits, getLinkedRefs, getPr, listDiscussion, listPrFiles, type PrComment, type PrFile, type PrInfo } from '../github/prs.ts';
 import { myVerdict, PendingReviewExists, isOwnComment, postReview, type InlineComment, type ReviewEvent } from '../github/publish.ts';
 import { inputTooLarge } from '../llm/agents.ts';
 import { NoProviderAvailable, type Router } from '../llm/router.ts';
 import { containsSecret, ownSecrets } from '../secrets.ts';
 import { PASS_OF, REVIEW_TYPES, reviewsOf, type Confidence, type Evidence, type Finding, type Job, type PostPreview, type Provider, type ReviewMode, type ReviewType } from '../types.ts';
 import { assess, atLeast, INJECTION_NOTE, openBlockers } from './confidence.ts';
-import { buildContext, docsSection, fence, openFindingsSection, recheckPrompt, refsEvidence, verifyPrompt, type ReviewContext } from './context.ts';
+import { buildContext, decisionsSection, docsSection, fence, fileNote, openFindingsSection, recheckPrompt, refsEvidence, resolveDecisionPaths, verifyPrompt, type ReviewContext } from './context.ts';
 import { countsLine, distinctQuestions, inlineBody, renderReview, type Decision, type ReviewParts } from './format.ts';
 import { consistencyInstructions, fixCheckInstructions, mainInstructions, recheckInstructions, securityInstructions, verifyInstructions } from './prompts.ts';
 import { relatedAlerts, relatedCandidates, relatedSection, type RelatedCandidate } from './related.ts';
 import { ConsistencyOut, consistencySchema, FixCheckOut, fixCheckSchema, RecheckOut, recheckSchema, ReviewOut, reviewSchema, VerifyOut, verifySchema } from './schema.ts';
-import { addedTextOf, lowerSeverity, minSeverity, placeFindings, scrubText, type Candidate } from './validate.ts';
+import { addedTextOf, lowerSeverity, minSeverity, placeFindings, scrubText, type Candidate, type Placed } from './validate.ts';
 import { POLICY_VERSION, hasStrictCoverage, readPolicy, readReport, strictApprovalBlocks } from './policy.ts';
 import { runStrictReview, StrictReviewWaiting, StrictReviewIncomplete } from './strict.ts';
 import { materializeSources } from './sources.ts';
@@ -36,6 +36,7 @@ export class PostRefused extends Error {}
 // Where a separate docs repository is checked out, inside the PR checkout.
 const partsKey = (jobId: number) => `review-parts:${jobId}`;
 const EXTERNAL_DOCS_DIR = '.external-docs';
+type ExternalDocs = { repos: { repo: string; dir: string; docs: boolean }[]; cleanup(): Promise<void> };
 
 // The review contains one of the app's own credentials. Never retried.
 export class UnsafeToPost extends Error {}
@@ -123,18 +124,22 @@ export class ReviewPipeline {
 
     const workDir = await fs.mkdtemp(path.join(os.tmpdir(), `auto-reviewer-work-${job.id}-`));
     let checkout: Checkout | null = null;
-    let docs: { repos: { repo: string; dir: string }[]; cleanup(): Promise<void> } | null = null;
+    let docs: ExternalDocs | null = null;
     try {
       checkout = await this.checkout(job, pr, signal, cfg);
 
       this.step(job, 'Reading the PR, linked issues and guidelines', 18);
-      const previous = this.previousFindings(job);
+      const knownFindings = this.previousFindings(job, false, true);
+      const previous = strict ? knownFindings : knownFindings.filter((f) => !f.late);
+      const lastReviewedSha = strict ? null : this.lastReviewedSha(job);
       const priorJob = strict ? this.db.jobsForPr(job.repo, job.pr_number).find((j) => j.id !== job.id && j.state === 'done' && j.dry_run === job.dry_run) : null;
       let ctx = await buildContext(this.gh, cfg, pr, job.since_sha, previous, this.cache, {
         snapshot: strict ? this.db.contextSnapshot(job.id) : null,
         recheckOnly: strict && job.kind === 'recheck',
         priorReview: priorJob?.review_body && priorJob.confidence !== 'high' ? { id: priorJob.id, text: `${priorJob.confidence_notes ?? ''}\n\n${priorJob.review_body}` } : undefined,
+        lastReviewedSha,
       });
+      const incrementalFiles = ctx.incrementalFiles;
       ctx.recovery = recovery;
       ctx.recheckOnly = strict && job.kind === 'recheck';
       // After new commits, one run checks the fixes instead of every review running again.
@@ -145,7 +150,7 @@ export class ReviewPipeline {
         if (full) {
           this.db.event(job.id, `Reviewing the whole PR again: ${full}`);
           job = this.db.updateJob(job.id, { since_sha: null });
-          if (ctx.incremental) ctx = await buildContext(this.gh, cfg, pr, null, previous, this.cache);
+          if (ctx.incremental) ctx = await buildContext(this.gh, cfg, pr, null, previous, this.cache, { lastReviewedSha });
         } else {
           fixCheck = true;
         }
@@ -155,6 +160,20 @@ export class ReviewPipeline {
         await materializeSources(ctx.sourceSnapshot, checkout.dir);
       }
       await this.projectContext(job, ctx, cfg);
+      // Strict always reviews code, security and requirements itself, with both providers.
+      // Of the consistency review it adds what Strict doesn't cover: the docs and other open PRs.
+      const chosen = reviewsOf(job);
+      const reviews: ReviewType[] = fixCheck ? [] : strict ? REVIEW_TYPES.filter((r) => r !== 'consistency' || (chosen.includes(r) && !ctx.recheckOnly)) : chosen;
+      const hasExternalDecisions = !strict && cfg.decisions.some((record) => record.repo);
+      if (hasExternalDecisions) docs = await this.externalDocs(job, checkout.dir, cfg, reviews.includes('consistency'));
+      if (!strict && cfg.decisions.length) {
+        const decisions = await resolveDecisionPaths(checkout.dir, cfg.decisions, docs?.repos ?? [], (message) => this.db.event(job.id, message, 'warn'));
+        if (decisions.length) {
+          ctx.withoutProjectContext ??= ctx.prompt;
+          ctx.prompt += `\n\n${decisionsSection(decisions)}`;
+        }
+        ctx.evidence = { ...ctx.evidence, decisions, promptChars: ctx.prompt.length };
+      }
       this.db.setEvidence(job.id, ctx.evidence);
       this.db.event(
         job.id,
@@ -163,19 +182,16 @@ export class ReviewPipeline {
       );
 
       const task = { cwd: checkout.dir, workDir, timeoutMs: cfg.limits.passTimeoutSec * 1000, signal };
-      const placeOpts = { checkoutDir: checkout.dir, prFiles: ctx.prFiles, previous, maxNits: cfg.limits.maxNits, strict, requirementText: ctx.issues.map((i) => `${i.title}\n${i.body}\n${i.comments.map((c) => c.body).join('\n')}`).join('\n') };
+      const fromMerge = new Set(ctx.fromMerge);
+      const placeOpts = { checkoutDir: checkout.dir, prFiles: ctx.prFiles, previous: knownFindings, fromMerge, maxNits: cfg.limits.maxNits, strict, requirementText: ctx.issues.map((i) => `${i.title}\n${i.body}\n${i.comments.map((c) => c.body).join('\n')}`).join('\n') };
 
-      // Strict always reviews code, security and requirements itself, with both providers.
-      // Of the consistency review it adds what Strict doesn't cover: the docs and other open PRs.
-      const chosen = reviewsOf(job);
-      const reviews: ReviewType[] = fixCheck ? [] : strict ? REVIEW_TYPES.filter((r) => r !== 'consistency' || (chosen.includes(r) && !ctx.recheckOnly)) : chosen;
       // The consistency review also gets the docs and the other open PRs touching the same files.
       let related: RelatedCandidate[] = [];
       let consistencyPrompt = ctx.prompt;
       if (reviews.includes('consistency')) {
-        docs = await this.externalDocs(job, checkout.dir, cfg);
+        if (!hasExternalDecisions) docs = await this.externalDocs(job, checkout.dir, cfg);
         try {
-          const changed = ctx.prFiles.map((f) => f.filename).filter((f) => !cfg.isExcludedFile(f));
+          const changed = ctx.prFiles.map((f) => f.filename).filter((f) => !cfg.isExcludedFile(f) && !fromMerge.has(f));
           related = await relatedCandidates(this.gh, this.cache, pr, changed, cfg.stalePrDays);
         } catch (err) {
           if (signal.aborted) throw err;
@@ -185,10 +201,11 @@ export class ReviewPipeline {
           ? `## Other open pull requests that change the same files\n${fence('other-open-prs', relatedSection(related))}`
           : 'No other open pull request changes the same files, so related_prs is empty.';
         const docsCfg = cfg.docs;
-        consistencyPrompt = `${ctx.prompt}\n\n${docsSection(docsCfg, docs?.repos ?? [])}\n\n${others}`;
+        const docRepos = docs?.repos.filter((r) => r.docs) ?? [];
+        consistencyPrompt = `${ctx.prompt}\n\n${docsSection(docsCfg, docRepos)}\n\n${others}`;
         this.db.setEvidence(job.id, {
           ...ctx.evidence,
-          docs: { paths: docsCfg?.paths ?? [], repo: docs?.repos.map((r) => r.repo).join(', ') || null },
+          docs: { paths: docsCfg?.paths ?? [], repo: docRepos.map((r) => r.repo).join(', ') || null },
           otherPrs: related.map((r) => ({ number: r.pr.number, title: r.pr.title, url: r.pr.url, files: r.files.length, staleDays: r.staleDays })),
           promptChars: consistencyPrompt.length,
         });
@@ -246,6 +263,7 @@ export class ReviewPipeline {
 
       this.step(job, 'Checking findings against the code', 88);
       const placed = placeFindings(candidates, placeOpts);
+      if (lastReviewedSha) await this.markLateFindings(job, lastReviewedSha, placed, incrementalFiles);
       if (strict) {
         // Retried Strict stages are checkpointed. Replace their local materialization so
         // a resumed job never accumulates duplicate findings.
@@ -273,6 +291,7 @@ export class ReviewPipeline {
           verify_reason: p.verify_reason,
           status: p.status,
           drop_reason: p.drop_reason,
+          late: p.late,
           comment_id: null,
           outcome: null,
         }),
@@ -288,6 +307,13 @@ export class ReviewPipeline {
       // Accepted from a person's reply (fix check only): closed and listed on its own, never counted.
       const acceptedIds = new Set((fix?.accepted ?? []).filter((id) => !resolvedIds.has(id)));
       const outsideIds = new Set(outs.flatMap((o) => o.scope.out_of_scope_previous_ids).filter((id) => !resolvedIds.has(id) && !acceptedIds.has(id)));
+      // The file comparison gives a definite scope verdict, whatever the model said.
+      for (const f of previous) {
+        if (!fromMerge.has(f.file)) continue;
+        resolvedIds.delete(f.id);
+        acceptedIds.delete(f.id);
+        outsideIds.add(f.id);
+      }
       const resolved = previous.filter((f) => resolvedIds.has(f.id));
       const outside = previous.filter((f) => outsideIds.has(f.id));
       const accepted = previous.filter((f) => acceptedIds.has(f.id));
@@ -322,11 +348,14 @@ export class ReviewPipeline {
       if (smuggled) {
         this.db.event(job.id, 'A model put a credential that is not in the PR into its summary or questions. It was redacted; check the PR for prompt injection.', 'warn');
       }
-      const reasonOf = (f: Finding) => ({ finding: f, reason: fix?.reasons.get(f.id) ? clean(fix.reasons.get(f.id)!) : '' });
+      const reasonOf = (f: Finding) => ({
+        finding: f,
+        reason: fromMerge.has(f.file) ? fileNote(f, ctx.prFiles, ctx.fromMerge) : clean(fix?.reasons.get(f.id) ?? ''),
+      });
       const parts: ReviewParts = fix
         ? {
             kind: 'fixcheck', headSha: job.head_sha, sinceSha: job.since_sha!, jobId: job.id, summary: lead?.text ?? '', findings: posted,
-            open: stillOpen.map(reasonOf), resolved: resolved.map(reasonOf), outOfScope: outside.map(reasonOf), accepted: accepted.map(reasonOf), excluded: ctx.excluded,
+            open: stillOpen.map(reasonOf), resolved: resolved.map(reasonOf), outOfScope: outside.map(reasonOf), accepted: accepted.map(reasonOf), excluded: ctx.excluded, fromMerge: ctx.fromMerge,
           }
         : ctx.recheckOnly
         ? {
@@ -355,6 +384,7 @@ export class ReviewPipeline {
             outOfScope: outside,
             large: !strict && ctx.large,
             excluded: ctx.excluded,
+            fromMerge: strict ? undefined : ctx.fromMerge,
             complete: strictResult?.report.complete,
           };
       this.db.setKv(partsKey(job.id), JSON.stringify(parts));
@@ -408,22 +438,27 @@ export class ReviewPipeline {
     }
   }
 
-  // Checks out the repo's separate docs repository, if Settings names one, inside the PR
-  // checkout so the consistency review can read it. Without it the review still runs.
-  private async externalDocs(job: Job, checkoutDir: string, cfg: RepoSettings): Promise<{ repos: { repo: string; dir: string }[]; cleanup(): Promise<void> } | null> {
-    // The repo's docs repository, and the repositories its context is built from.
-    const wanted = [...new Set([cfg.docs?.docsRepo, ...cfg.context.sources.map((s) => s.repo)].filter((r): r is string => Boolean(r)))];
+  // Checks out external docs and decision records inside the PR checkout.
+  private async externalDocs(job: Job, checkoutDir: string, cfg: RepoSettings, includeDocs = true): Promise<ExternalDocs | null> {
+    const docs = includeDocs ? [cfg.docs?.docsRepo, ...cfg.context.sources.map((s) => s.repo)].filter((r): r is string => Boolean(r)) : [];
+    const decisions = cfg.profile === 'strict' ? [] : cfg.decisions.flatMap((record) => record.repo ? [record.repo] : []);
+    const wanted = [...new Set([...docs, ...decisions])];
     if (!wanted.length) return null;
-    const repos: { repo: string; dir: string }[] = [];
+    const repos: ExternalDocs['repos'] = [];
     const cleanups: (() => Promise<void>)[] = [];
     for (const docsRepo of wanted) {
       const dir = `${EXTERNAL_DOCS_DIR}/${docsRepo.split('/')[1]}`;
       try {
         this.step(job, `Fetching the docs repository ${docsRepo}`, 20);
         const sha = await this.cache.fetchDefault(docsRepo);
-        await fs.mkdir(path.join(checkoutDir, EXTERNAL_DOCS_DIR), { recursive: true });
-        const worktree = await this.cache.worktreeAt(docsRepo, sha, path.join(checkoutDir, dir));
-        repos.push({ repo: docsRepo, dir });
+        const externalRoot = path.join(checkoutDir, EXTERNAL_DOCS_DIR);
+        await fs.mkdir(externalRoot, { recursive: true });
+        if (!(await fs.lstat(externalRoot)).isDirectory()) throw new Error('the external docs path is not a directory');
+        const destination = path.join(checkoutDir, dir);
+        const entry = await fs.lstat(destination).catch(() => null);
+        if (entry?.isSymbolicLink()) throw new Error('the docs checkout path is a symlink');
+        const worktree = await this.cache.worktreeAt(docsRepo, sha, destination);
+        repos.push({ repo: docsRepo, dir, docs: docs.includes(docsRepo) });
         cleanups.push(worktree.cleanup);
       } catch (err) {
         const why = err instanceof Error ? err.message.split('\n')[0] : String(err);
@@ -468,7 +503,7 @@ export class ReviewPipeline {
         this.db.event(job.id, `Project context: ${result.hits.length} section(s) from ${new Set(result.hits.map((h) => h.path)).size} document(s), out of ${result.docs} in the baseline`);
       }
       if (saved.section) {
-        ctx.withoutProjectContext = ctx.prompt;
+        ctx.withoutProjectContext ??= ctx.prompt;
         ctx.prompt += `\n\n${saved.section}`;
         if (ctx.contextPrompt) ctx.contextPrompt += `\n\n${saved.section}`;
       }
@@ -503,7 +538,7 @@ export class ReviewPipeline {
       this.db.event(job.id, `Couldn't read the PR discussion (${err instanceof Error ? err.message : err}); checking without it`, 'warn');
       return [];
     });
-    const prompt = `${ctx.prompt}\n\n${openFindingsSection(open, discussion, ctx.prFiles)}`;
+    const prompt = `${ctx.prompt}\n\n${openFindingsSection(open, discussion, ctx.prFiles, ctx.fromMerge)}`;
     this.db.setEvidence(job.id, { ...ctx.evidence, promptChars: prompt.length });
     const res = await this.router.run(job.id, 'fixcheck', { ...task, instructions: fixCheckInstructions(this.gh.me), prompt, schema: fixCheckSchema }, { config: cfg });
     const parsed = FixCheckOut.safeParse(res.output);
@@ -548,6 +583,7 @@ export class ReviewPipeline {
     if (open.length) {
       const workDir = await fs.mkdtemp(path.join(os.tmpdir(), `auto-reviewer-work-${job.id}-`));
       let checkout: Checkout | null = null;
+      let docs: ExternalDocs | null = null;
       try {
         checkout = await this.checkout(job, pr, signal, cfg);
         this.step(job, 'Reading what was said on the PR since the last review', 18);
@@ -558,7 +594,9 @@ export class ReviewPipeline {
           getLinkedRefs(this.gh, pr),
           listPrFiles(this.gh, job.repo, job.pr_number),
         ]);
-        const prompt = recheckPrompt(pr, open, discussion, issues, prFiles);
+        if (cfg.decisions.some((record) => record.repo)) docs = await this.externalDocs(job, checkout.dir, cfg, false);
+        const decisions = await resolveDecisionPaths(checkout.dir, cfg.decisions, docs?.repos ?? [], (message) => this.db.event(job.id, message, 'warn'));
+        const prompt = recheckPrompt(pr, open, discussion, issues, prFiles, decisions);
         const threads = new Set(open.map((f) => f.comment_id).filter((id) => id !== null));
         const people = discussion.filter((c) => !isOwnComment(c.body));
         const persons = peopleSaid(discussion);
@@ -567,6 +605,7 @@ export class ReviewPipeline {
           ...refsEvidence(issues, prs),
           guidelines: [],
           history: [],
+          decisions: cfg.decisions.length ? decisions : undefined,
           previousFindings: open.length,
           discussion: {
             threadReplies: people.filter((c) => c.inReplyTo !== null && threads.has(c.inReplyTo)).length,
@@ -606,6 +645,7 @@ export class ReviewPipeline {
         summary = clean(parsed.data.summary);
         pass = { level: parsed.data.review_confidence.level, reason: clean(parsed.data.review_confidence.reason) };
       } finally {
+        await docs?.cleanup().catch(() => {});
         await checkout?.cleanup();
         await fs.rm(workDir, { recursive: true, force: true });
       }
@@ -668,15 +708,47 @@ export class ReviewPipeline {
     };
   }
 
-  // Findings raised in earlier reviews of this PR that haven't been marked fixed.
-  private previousFindings(job: Job, includePublished = false): Finding[] {
+  private lastReviewedSha(job: Job): string | null {
+    const sha = job.since_sha ?? this.db.jobsForPr(job.repo, job.pr_number)
+      .find((j) => j.id < job.id && j.state === 'done' && (j.dry_run === job.dry_run || j.dry_run === 0))?.head_sha;
+    return sha && sha !== job.head_sha ? sha : null;
+  }
+
+  private async markLateFindings(job: Job, lastSha: string, placed: Placed[], incrementalFiles?: PrFile[]) {
+    const candidates = placed.filter((f) => f.status !== 'dropped' && f.file && f.category !== 'security' && f.severity !== 'blocker');
+    if (!candidates.length) return;
+
+    // A two-commit diff works even if a rebase left the old head off the branch.
+    let delta: PrFile[] | null = incrementalFiles ?? await this.cache.hasCommit(job.repo, lastSha)
+      .then((local) => local ? this.cache.diffFiles(job.repo, lastSha, job.head_sha) : null)
+      .catch(() => null);
+    delta ??= await compareCommits(this.gh, job.repo, lastSha, job.head_sha).catch(() => null);
+    if (!delta) return;
+
+    const changes = new Map(delta.map((f) => [f.filename, f.patch ? parsePatch(f.patch).addedLines : null]));
+    let late = 0;
+    for (const finding of candidates) {
+      const lines = changes.get(finding.file);
+      const line = finding.line;
+      if (lines === null || (lines && (line === null || [-3, -2, -1, 0, 1, 2, 3].some((offset) => lines.has(line + offset))))) continue;
+      finding.status = 'summary';
+      finding.severity = minSeverity(finding.severity, 'minor');
+      finding.late = 1;
+      late++;
+    }
+    if (late) this.db.event(job.id, `${late} finding(s) on code unchanged since ${lastSha.slice(0, 7)} moved to "Missed earlier, not blocking"`);
+  }
+
+  // Earlier findings still open. Late findings are only needed to avoid repeating them.
+  private previousFindings(job: Job, includePublished = false, includeLate = false): Finding[] {
     return this.db.all<Finding>(
       `SELECT f.* FROM findings f JOIN jobs j ON j.id = f.job_id
        WHERE j.repo = ? AND j.pr_number = ? AND j.id != ? AND j.state = 'done' AND (j.dry_run = ? OR (? = 1 AND j.dry_run = 0))
          AND f.status != 'dropped'
+         AND (f.late = 0 OR ? = 1)
          AND (f.resolved_by_job IS NULL OR (f.resolved_by_job != ? AND NOT EXISTS (SELECT 1 FROM jobs resolved WHERE resolved.id = f.resolved_by_job AND resolved.state = 'done')))
          AND COALESCE(f.outcome, '') != 'deleted'`,
-      job.repo, job.pr_number, job.id, job.dry_run, includePublished ? 1 : 0, job.id,
+      job.repo, job.pr_number, job.id, job.dry_run, includePublished ? 1 : 0, includeLate || readPolicy(job)?.settings.profile === 'strict' ? 1 : 0, job.id,
     );
   }
 
@@ -706,7 +778,7 @@ export class ReviewPipeline {
       const res = await this.router.run(job.id, 'verify', {
         ...task,
         instructions: verifyInstructions(),
-        prompt: verifyPrompt(ctx, toVerify.map(({ c }) => c.file), list),
+        prompt: verifyPrompt(ctx, toVerify.map(({ c }) => c.file), list, ctx.evidence.decisions),
         schema: verifySchema,
       }, { config: cfg });
       const parsed = VerifyOut.safeParse(res.output);
@@ -764,13 +836,15 @@ export class ReviewPipeline {
     const strict = this.cfg.forRepo(job.repo).profile === 'strict' || readPolicy(job)?.settings.profile === 'strict';
     const reasons: string[] = [];
     if (!enabled || frozen?.enabled === false) reasons.push('Approving is turned off for this repo in Settings');
-    const findings = [...posted, ...this.previousFindings(job, true)];
+    const parts = this.parts(job);
+    const fromMerge = new Set(parts?.kind === 'recheck' ? [] : parts?.fromMerge);
+    const findings = [...posted, ...this.previousFindings(job, true)].filter((f) => !fromMerge.has(f.file));
     const blockers = openBlockers(findings);
     if (blockers) reasons.push(`${blockers} blocker${blockers === 1 ? '' : 's'} still open`);
     // Nothing open, in this review or an earlier one: confidence doesn't hold it back. It still
     // does when there is something open, and a PR that tried to get a credential out of the
     // reviewer is never approved.
-    const open = findings.filter((f) => f.status !== 'dropped').length;
+    const open = findings.filter((f) => f.status !== 'dropped' && (strict || !f.late)).length;
     if (job.confidence_notes?.includes(INJECTION_NOTE)) reasons.push(INJECTION_NOTE);
     if (!job.confidence) reasons.push('This review has no confidence level (it was made before approvals existed)');
     else if ((open || strict) && (!atLeast(job.confidence, minConfidence) || (frozen && !atLeast(job.confidence, frozen.minConfidence)))) reasons.push(`Confidence is ${job.confidence}; approving needs ${minConfidence === 'high' || frozen?.minConfidence === 'high' ? 'high' : 'medium'}`);

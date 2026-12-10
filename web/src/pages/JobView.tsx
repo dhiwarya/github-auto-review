@@ -43,7 +43,7 @@ function FindingCard({ f }: { f: Finding }) {
             {f.verification === 'skipped' ? 'not double-checked' : `${f.verification} by ${f.verified_by}`}
           </span>
         )}
-        {!dropped && <span>{f.status === 'inline' ? 'inline comment' : 'in review summary'}</span>}
+        {!dropped && <span>{f.status === 'inline' ? 'inline comment' : f.late ? 'missed earlier: not blocking' : 'in review summary'}</span>}
         {f.outcome && <span>{OUTCOME_LABEL[f.outcome] ?? f.outcome}</span>}
         {f.resolved_by_job && <span>{f.resolved_as === 'out_of_scope' ? "outside this PR's job: no longer counted" : f.resolved_as === 'accepted' ? 'accepted from a reply: no longer counted' : 'fixed in a later commit'}</span>}
         {dropped && <span className="drop-reason">Discarded: {f.drop_reason}</span>}

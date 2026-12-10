@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { Db } from '../src/db.ts';
 import { readPolicy } from '../src/review/policy.ts';
 import { SettingsStore } from '../src/settings.ts';
+import { RepoSchema } from '../src/settings-schema.ts';
 import type { Job } from '../src/types.ts';
 import { setRepo } from './helpers.ts';
 
@@ -33,7 +34,25 @@ describe('SettingsStore', () => {
     assert.equal(added.dryRun, true);
     assert.equal(added.mode, 'draft');
     assert.equal(added.profile, 'standard');
+    assert.deepEqual(added.decisions, []);
     assert.deepEqual(added.reviews, ['code', 'security', 'consistency']);
+  });
+
+  it('saves team decision paths and only accepts relative paths with segment wildcards', () => {
+    const cfg = new SettingsStore(db);
+    const decisions = [
+      { path: ' notes/decisions.md ' },
+      { repo: 'acme/docs-repo', path: 'notes/Package_2026-0?' },
+    ];
+    setRepo(cfg, 'acme/api', { context: { decisions } });
+    assert.deepEqual(new SettingsStore(db).forRepo('acme/api').decisions, [
+      { repo: null, path: 'notes/decisions.md' },
+      decisions[1],
+    ]);
+    for (const path of ['../decisions.md', 'notes/../decisions.md', '/notes/decisions.md', 'C:\\notes\\decisions.md', 'notes/**/decisions.md']) {
+      assert.equal(RepoSchema.safeParse({ repo: 'acme/api', context: { decisions: [{ path }] } }).success, false, path);
+    }
+    assert.equal(RepoSchema.safeParse({ repo: 'acme/api', context: { decisions: Array(21).fill(decisions[0]) } }).success, false);
   });
 
   it('keeps separate settings for each repo', () => {
@@ -170,7 +189,7 @@ describe('SettingsStore', () => {
     assert.deepEqual([api.profile, api.dryRun, api.mode, api.stalePrDays], ['strict', false, 'publish', 14]);
     assert.deepEqual(api.reviews, ['code', 'security']);
     assert.deepEqual(api.docs, { paths: ['docs/'], docsRepo: 'acme/handbook', notes: 'Hand-written.' });
-    assert.deepEqual(api.context, { id: 'ctx00001', sources: [{ repo: 'acme/handbook', path: '' }], notes: 'Cents.' });
+    assert.deepEqual(api.context, { id: 'ctx00001', sources: [{ repo: 'acme/handbook', path: '' }], decisions: [], notes: 'Cents.' });
     assert.deepEqual([api.labels.approved, api.skipAuthors, api.approval.minConfidence], ['a', ['a-bot'], 'medium']);
     assert.equal(api.isExcludedFile('yarn.lock'), true);
 

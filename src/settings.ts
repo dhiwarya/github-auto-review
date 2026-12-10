@@ -50,6 +50,7 @@ export class RepoSettings {
   get skipAuthors() { return this.data.skipAuthors; }
   get stalePrDays() { return this.data.stalePrDays; }
   get context() { return this.data.context; }
+  get decisions() { return this.data.context.decisions; }
   get strict() { return this.data.strict; }
   get models() { return this.data.models; }
   get schedule() { return this.data.schedule; }

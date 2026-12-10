@@ -8,8 +8,10 @@ import { ContextStore } from '../src/context/store.ts';
 import { Db } from '../src/db.ts';
 import { RepoCache } from '../src/git/mirror.ts';
 import type { GitHub } from '../src/github/client.ts';
+import { getPr } from '../src/github/prs.ts';
 import { isOwnComment } from '../src/github/publish.ts';
 import type { Router, RouterTask } from '../src/llm/router.ts';
+import { buildContext } from '../src/review/context.ts';
 import { fullReviewReason, ReviewPipeline } from '../src/review/pipeline.ts';
 import { consistencyInstructions, mainInstructions, strictInstructions } from '../src/review/prompts.ts';
 import { relatedAlerts, type RelatedCandidate } from '../src/review/related.ts';
@@ -32,6 +34,8 @@ function makeRemotes(root: string) {
   git('init', '-q');
   fs.writeFileSync(path.join(work, 'app.js'), 'export const add = (a, b) => a + b;\n');
   fs.writeFileSync(path.join(work, 'other.js'), 'export const y = 1;\n');
+  fs.mkdirSync(path.join(work, 'notes'));
+  fs.writeFileSync(path.join(work, 'notes', 'decisions.md'), 'Use the agreed patch base.\n');
   git('add', '.');
   git('commit', '-qm', 'Add app');
   const base = git('rev-parse', 'HEAD');
@@ -55,8 +59,58 @@ function makeRemotes(root: string) {
   };
   const fixed = onTop('pr11', 'app.js', 'export const safeDiv = (a, b) => (b === 0 ? null : a / b);\n');
   const grown = onTop('pr12', 'big.js', Array.from({ length: 450 }, (_, i) => `export const v${i} = ${i};\n`).join(''));
+
+  const write = (file: string, value: number) => fs.writeFileSync(path.join(work, `${file}.ts`), `export const ${file} = ${value};\n`);
+  git('checkout', '-qb', 'feature', 'main');
+  for (const file of ['a', 'b', 'c', 'd']) write(file, 0);
+  git('add', 'a.ts', 'b.ts', 'c.ts', 'd.ts');
+  git('commit', '-qm', 'Add files');
+  const feature = git('rev-parse', 'HEAD');
+  git('checkout', '-qb', 'dev');
+  for (const file of ['a', 'b', 'd']) write(file, 1);
+  git('commit', '-qam', 'Update dev files');
+  const dev = git('rev-parse', 'HEAD');
+  git('checkout', '-qb', 'merge-pr', feature);
+  write('d', 2);
+  git('commit', '-qam', 'Update d');
+  const beforeMerge = git('rev-parse', 'HEAD');
+  assert.throws(() => git('merge', '--no-edit', 'dev'), { status: 1 });
+  write('d', 3);
+  git('add', 'd.ts');
+  git('commit', '-qm', 'Merge dev and resolve d');
+  const merge = git('rev-parse', 'HEAD');
+  write('c', 2);
+  git('commit', '-qam', 'Update c');
+  const merged = git('rev-parse', 'HEAD');
+
+  git('checkout', '-qb', 'late-before', feature);
+  for (const file of ['a', 'b', 'c', 'd']) write(file, 2);
+  git('commit', '-qam', 'Update feature files');
+  const lateBefore = git('rev-parse', 'HEAD');
+  git('checkout', '-qb', 'late-after');
+  write('c', 3);
+  git('commit', '-qam', 'Update c again');
+  const lateAfter = git('rev-parse', 'HEAD');
+
+  git('checkout', '-q', 'feature');
+  fs.writeFileSync(path.join(work, 'base.ts'), 'export const base = 1;\n');
+  git('add', 'base.ts');
+  git('commit', '-qm', 'Advance the base');
+  const advanced = git('rev-parse', 'HEAD');
+  git('checkout', '-qb', 'late-rebased');
+  for (const file of ['a', 'b', 'd']) write(file, 2);
+  write('c', 3);
+  git('commit', '-qam', 'Update feature files on the new base');
+  const rebased = git('rev-parse', 'HEAD');
+  git('checkout', '-qb', 'sync-pr', feature);
+  write('c', 2);
+  git('commit', '-qam', 'Update c');
+  git('merge', '-q', '--no-edit', 'feature');
+  const synced = git('rev-parse', 'HEAD');
+
   execFileSync('git', ['init', '-q', '--bare', remote]);
   git('push', '-q', remote, 'main:refs/heads/main', 'pr7:refs/pull/7/head', 'pr8:refs/pull/8/head', 'pr9:refs/pull/9/head', 'pr10:refs/pull/10/head', 'pr11:refs/pull/11/head', 'pr12:refs/pull/12/head');
+  git('push', '-q', remote, 'feature:refs/heads/feature', 'merge-pr:refs/pull/13/head', 'sync-pr:refs/pull/14/head', 'late-before:refs/pull/15/head', 'late-after:refs/pull/16/head', 'late-rebased:refs/pull/17/head');
 
   const docsWork = path.join(root, 'docs-work');
   const docsRemote = path.join(root, 'handbook.git');
@@ -64,15 +118,19 @@ function makeRemotes(root: string) {
   exec(docsWork, 'init', '-q');
   fs.writeFileSync(path.join(docsWork, 'guide.md'), 'The app can add numbers.\n');
   fs.writeFileSync(path.join(docsWork, 'multiply.md'), '# Multiplying\nThe mul export multiplies two numbers. See the [guide](guide.md).\n');
+  fs.mkdirSync(path.join(docsWork, 'notes'));
+  fs.writeFileSync(path.join(docsWork, 'notes', 'decisions.txt'), 'Keep the public API version.\n');
   exec(docsWork, 'add', '.');
   exec(docsWork, 'commit', '-qm', 'Guide');
   execFileSync('git', ['init', '-q', '--bare', docsRemote]);
   exec(docsWork, 'push', '-q', docsRemote, 'main:refs/heads/main');
   execFileSync('git', ['--git-dir', docsRemote, 'symbolic-ref', 'HEAD', 'refs/heads/main']);
-  return { remote, docsRemote, base, head, fixed, grown };
+  return { remote, docsRemote, base, head, fixed, grown, feature, dev, beforeMerge, merge, merged, advanced, synced, lateBefore, lateAfter, rebased };
 }
 
-function fakeGitHub(base: string, head: string, size = { additions: 1, deletions: 0 }, extraFiles: unknown[] = []) {
+const appFile = { filename: 'app.js', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n export const add = (a, b) => a + b;\n+export const mul = (a, b) => a * b;' };
+
+function fakeGitHub(base: string, head: string, size = { additions: 1, deletions: 0 }, files: unknown[] = [appFile], baseRef = 'main') {
   const pr = (number: number, title: string, updated: string) => ({ number, title, html_url: `https://github.com/acme/api/pull/${number}`, user: { login: 'someone' }, draft: false, updated_at: updated });
   return {
     me: 'me',
@@ -88,11 +146,11 @@ function fakeGitHub(base: string, head: string, size = { additions: 1, deletions
           get: async () => ({
             data: {
               title: 'Add mul', body: '', html_url: 'https://github.com/acme/api/pull/7', user: { login: 'author' }, draft: false, state: 'open',
-              head: { sha: head, ref: 'pr7' }, base: { sha: base, ref: 'main', repo: { full_name: 'acme/api' } },
-              ...size, changed_files: 1, labels: [], requested_reviewers: [{ login: 'me' }],
+              head: { sha: head, ref: 'pr7' }, base: { sha: base, ref: baseRef, repo: { full_name: 'acme/api' } },
+              ...size, changed_files: files.length, labels: [], requested_reviewers: [{ login: 'me' }],
             },
           }),
-          listFiles: async () => ({ data: [{ filename: 'app.js', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n export const add = (a, b) => a + b;\n+export const mul = (a, b) => a * b;' }, ...extraFiles] }),
+          listFiles: async () => ({ data: files }),
           listReviewComments: async () => ({ data: [] }),
           list: async () => ({ data: [pr(7, 'Add mul', daysAgo(0)), pr(8, 'Add div', daysAgo(2.5)), pr(9, 'Add pow', daysAgo(90.5)), pr(10, 'Other', daysAgo(1.5))] }),
         },
@@ -114,7 +172,7 @@ const review = (over: Record<string, unknown> = {}) => ({
 
 describe('choosing the reviews', { skip: process.platform === 'win32' && 'uses POSIX paths in the stand-in remotes' }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'prr-reviews-'));
-  const { remote, docsRemote, base, head, fixed, grown } = makeRemotes(root);
+  const { remote, docsRemote, base, head, fixed, grown, feature, dev, beforeMerge, merge, merged, advanced, synced, lateBefore, lateAfter, rebased } = makeRemotes(root);
   // A fresh database for each test; the repo copies are shared.
   const dbs: Db[] = [];
   const fresh = (name: string) => {
@@ -228,27 +286,42 @@ describe('choosing the reviews', { skip: process.platform === 'win32' && 'uses P
     assert.doesNotMatch(done.confidence_notes ?? '', /No code review ran|No security review ran/);
   });
 
-  it('looks the change up in the repo context and gives it to the reviews that judge behavior', async () => {
+  it('gives project context and team decision paths to the passes that use them', async () => {
     const { db, cfg } = fresh('ctx');
-    setRepo(cfg, 'acme/api', { context: { id: 'ctx00001', sources: [{ repo: 'acme/handbook', path: '' }], notes: 'Amounts are in cents.' } });
-    const { router, runs } = fakeRouter({ main: review(), security: review() });
-    const j = job(db, 'code,security');
+    setRepo(cfg, 'acme/api', { context: {
+      id: 'ctx00001', sources: [{ repo: 'acme/handbook', path: '' }], notes: 'Amounts are in cents.',
+      decisions: [{ path: 'notes/decisions.md' }, { repo: 'acme/handbook', path: 'notes/decisions.txt' }],
+    } });
+    const finding = {
+      category: 'bug', severity: 'major', confidence: 'high', file: 'app.js', line: 2, title: 'Wrong result for empty input',
+      evidence: 'export const mul = (a, b) => a * b;', problem: 'It returns an invalid value for empty input.', suggestion: 'Validate the input.',
+    };
+    const { router, runs } = fakeRouter({
+      main: review({ findings: [finding] }), security: review(), consistency: review({ related_prs: [] }),
+      verify: { verdicts: [{ id: 0, verdict: 'confirmed', adjusted_severity: 'major', reason: 'Read the changed code.' }] },
+    });
+    const j = job(db, 'code,security,consistency');
     const context = new ContextStore(db);
     await new ReviewPipeline(fakeGitHub(base, head), cfg, db, router, cache, context).run(j, new AbortController().signal);
 
-    assert.equal(runs.length, 2);
-    // The security review reads the code; the project's design notes aren't sent to it.
+    assert.deepEqual(runs.map((r) => r.purpose).sort(), ['consistency', 'main', 'security', 'verify']);
     const security = runs.find((r) => r.purpose === 'security')!;
-    assert.doesNotMatch(security.prompt, /## Project context/);
+    assert.doesNotMatch(security.prompt, /## Project context|## The team's recorded decisions|notes\/decisions/);
     assert.match(security.prompt, /diff --git/);
-    for (const run of runs.filter((r) => r.purpose !== 'security')) {
+    for (const run of runs.filter((r) => r.purpose === 'main' || r.purpose === 'consistency')) {
       assert.match(run.prompt, /## Project context/);
       assert.match(run.prompt, /2 documents, from acme\/handbook@[0-9a-f]{7}/);
       assert.match(run.prompt, /From the repository's reviewer: Amounts are in cents\./);
       assert.match(run.prompt, /#### acme\/handbook: multiply\.md — Multiplying\nThe mul export multiplies two numbers\./);
       assert.match(run.prompt, /#### acme\/handbook: guide\.md — guide \(linked with "Multiplying"\)\nThe app can add numbers\./);
     }
+    for (const run of runs.filter((r) => r.purpose !== 'security')) {
+      assert.match(run.prompt, /## The team's recorded decisions[\s\S]*- notes\/decisions\.md\n- \.external-docs\/handbook\/notes\/decisions\.txt/);
+      assert.doesNotMatch(run.prompt, /Use the agreed patch base|Keep the public API version/);
+      assert.ok(run.sawDocs);
+    }
     const evidence = db.evidence(j.id) as Evidence;
+    assert.deepEqual(evidence.decisions, ['notes/decisions.md', '.external-docs/handbook/notes/decisions.txt']);
     assert.equal(evidence.context?.docs, 2);
     assert.deepEqual(evidence.context?.hits.map((h) => [h.path, h.how]), [['multiply.md', 'matched'], ['guide.md', 'linked']]);
     assert.ok(evidence.context?.terms.includes('mul'));
@@ -289,6 +362,7 @@ describe('choosing the reviews', { skip: process.platform === 'win32' && 'uses P
 
   it('checks the fixes in one run after a small follow-up commit', async () => {
     const { db, cfg } = fresh('fixcheck');
+    setRepo(cfg, 'acme/api', { context: { decisions: [{ repo: 'acme/handbook', path: 'notes/decisions.txt' }] } });
     const { earlier, next } = followUp(db, 11, fixed);
     const { router, runs } = fakeRouter({
       fixcheck: {
@@ -304,6 +378,10 @@ describe('choosing the reviews', { skip: process.platform === 'win32' && 'uses P
 
     assert.deepEqual(runs.map((r) => r.purpose), ['fixcheck'], 'one run instead of three reviews');
     const prompt = runs[0].prompt;
+    assert.ok(runs[0].sawDocs);
+    assert.match(prompt, /## The team's recorded decisions[\s\S]*- \.external-docs\/handbook\/notes\/decisions\.txt/);
+    assert.doesNotMatch(prompt, /Keep the public API version/);
+    assert.deepEqual(db.evidence(next.id)?.decisions, ['.external-docs/handbook/notes/decisions.txt']);
     assert.match(prompt, /This is a follow-up review/);
     assert.match(prompt, /### Finding id \d+\nmajor · bug · app\.js:2\nThis PR changes this file\.\nTitle: Dividing by zero/);
     assert.match(prompt, /safeDiv/, 'the new commit is in the diff');
@@ -317,7 +395,7 @@ describe('choosing the reviews', { skip: process.platform === 'win32' && 'uses P
     assert.equal(db.all<{ resolved_by_job: number }>('SELECT resolved_by_job FROM findings WHERE id = ?', earlier.id)[0].resolved_by_job, next.id);
     assert.equal(done.confidence, 'high', 'a fix check is not "reviews switched off"');
     assert.equal(done.spec_status, 'aligned', 'the last review\'s verdict on the issue stands');
-    assert.match(done.review_body ?? '', /^\*\*Looks good\.\*\* The finding from my last review is fixed\.\n\nThe division is guarded now\.\n\n\*\*Fixed\*\*\n\n- Dividing by zero \(`app\.js`\): Division by zero returns null now\./);
+    assert.match(done.review_body ?? '', /^\*\*Looks good\.\*\* The finding from my last review is fixed\.\n\nThe division is guarded now\.\n\n\*\*Fixed\*\*\n\n- Dividing by zero\n/);
     assert.match(done.review_body ?? '', /<sub>Follow-up check of `[0-9a-f]{7}`: the changes since `[0-9a-f]{7}`<\/sub>$/);
   });
 
@@ -411,7 +489,7 @@ describe('choosing the reviews', { skip: process.platform === 'win32' && 'uses P
     const { db, cfg } = fresh('bigfollowup');
     const { next } = followUp(db, 12, grown);
     const { router, runs } = fakeRouter({ main: review(), security: review(), consistency: review({ related_prs: [] }) });
-    await new ReviewPipeline(fakeGitHub(base, grown, { additions: 451, deletions: 0 }, [{ filename: 'big.js', status: 'added', additions: 450, deletions: 0 }]), cfg, db, router, cache).run(next, new AbortController().signal);
+    await new ReviewPipeline(fakeGitHub(base, grown, { additions: 451, deletions: 0 }, [appFile, { filename: 'big.js', status: 'added', additions: 450, deletions: 0 }]), cfg, db, router, cache).run(next, new AbortController().signal);
     assert.deepEqual(runs.map((r) => r.purpose).sort(), ['consistency', 'main', 'security']);
     assert.doesNotMatch(runs[0].prompt, /This is a follow-up review/);
     assert.equal(db.job(next.id)!.since_sha, null);
@@ -427,6 +505,154 @@ describe('choosing the reviews', { skip: process.platform === 'win32' && 'uses P
     assert.deepEqual(runs.map((r) => r.purpose).sort(), ['consistency', 'main', 'security']);
     assert.match(runs[0].prompt, /This is a follow-up review/);
   });
+
+  const historyJob = (db: Db, prNumber: number, baseSha: string, headSha: string, sinceSha: string | null = null) => db.insertJob({
+    repo: 'acme/api', pr_number: prNumber, pr_title: 'Update files', pr_url: 'u', author: 'author', head_sha: headSha, base_sha: baseSha,
+    since_sha: sinceSha, reviews: 'code,security,consistency', mode: 'publish', source: 'manual', dry_run: 1, state: 'queued',
+    additions: 4, deletions: 4, changed_files: 4,
+  });
+  const historyGitHub = async (prNumber: number, baseSha: string, headSha: string) => {
+    await cache.fetchPr('acme/api', prNumber, headSha, 'feature', baseSha);
+    const files = await cache.diffFiles('acme/api', baseSha, headSha);
+    const size = { additions: 0, deletions: 0 };
+    for (const f of files) {
+      size.additions += f.additions;
+      size.deletions += f.deletions;
+    }
+    return fakeGitHub(baseSha, headSha, size, files, 'feature');
+  };
+  const fileFinding = (file: string, value: number, severity = 'major', category = 'bug') => ({
+    file: `${file}.ts`, line: 1, severity, category, confidence: 'high', title: `Wrong value in ${file}`,
+    evidence: `export const ${file} = ${value};`, problem: 'The value is too high.', suggestion: 'Use a lower value.',
+  });
+
+  for (const followUp of [false, true]) {
+    it(`leaves merged-in files out of a ${followUp ? 'fix check' : 'full review'}`, async () => {
+      const { db, cfg } = fresh(followUp ? 'merge-fix' : 'merge-full');
+      const gh = await historyGitHub(13, feature, merged);
+      const first = historyJob(db, 13, feature, beforeMerge);
+      db.setState(first.id, 'done');
+      const earlier = outsideFinding(db, first.id);
+      db.updateFinding(earlier.id, { file: 'b.ts', title: 'Earlier finding on b' });
+      const next = historyJob(db, 13, feature, merged, followUp ? beforeMerge : null);
+      const findings = [fileFinding('a', 1)];
+      const { router, runs } = fakeRouter({
+        main: review({ findings, resolved_previous_ids: [earlier.id] }),
+        security: review(),
+        consistency: review({ related_prs: [] }),
+        fixcheck: {
+          findings, summary: 'Read the changes.',
+          verdicts: [{ id: earlier.id, status: 'resolved', reason: 'The value is fixed.' }],
+          review_confidence: { level: 'high', reason: 'Read the changes.' },
+        },
+      });
+
+      const pr = await getPr(gh, 'acme/api', 13);
+      const ctx = await buildContext(gh, cfg.forRepo('acme/api'), pr, next.since_sha, [], cache);
+      assert.deepEqual(ctx.fromMerge, ['a.ts', 'b.ts']);
+      assert.deepEqual(ctx.prFiles.map((f) => f.filename), ['a.ts', 'b.ts', 'c.ts', 'd.ts']);
+      assert.equal(ctx.changedLines, 4);
+      assert.deepEqual(ctx.evidence.history.map((h) => h.file), ['c.ts', 'd.ts']);
+
+      await new ReviewPipeline(gh, cfg, db, router, cache).run(next, new AbortController().signal);
+      const { prompt } = runs.find((r) => r.purpose === (followUp ? 'fixcheck' : 'main'))!;
+      assert.ok(prompt.includes(`This PR merges other commits into its branch: merge commit ${merge.slice(0, 7)} brings in ${dev.slice(0, 7)}.`));
+      assert.match(prompt, /Files left out: a\.ts, b\.ts\./);
+      assert.ok(prompt.includes(`[same as merged commit ${dev.slice(0, 7)}: not reviewed]`));
+      assert.doesNotMatch(prompt, /diff --git a\/[ab]\.ts/);
+      assert.match(prompt, /diff --git a\/c\.ts[\s\S]*diff --git a\/d\.ts[\s\S]*\+export const d = 3;/);
+      assert.deepEqual(db.evidence(next.id)?.diff?.files.map((f) => [f.name, f.state]), [
+        ['a.ts', 'merged'], ['b.ts', 'merged'], ['c.ts', 'reviewed'], ['d.ts', 'reviewed'],
+      ]);
+      const [dropped] = db.findings(next.id);
+      assert.equal(dropped.status, 'dropped');
+      assert.equal(dropped.drop_reason, "the file comes unchanged from a merged commit, outside this PR's job");
+      const closed = db.findings(first.id)[0];
+      assert.equal(closed.resolved_by_job, next.id);
+      assert.equal(closed.resolved_as, 'out_of_scope');
+      const done = db.job(next.id)!;
+      assert.equal(done.confidence, 'high');
+      assert.match(done.review_body ?? '', /Left out 2 files that come unchanged from merged commits/);
+    });
+  }
+
+  it("reviews all PR files when a merge only catches up with the PR's base", async () => {
+    const { cfg } = fresh('sync-base');
+    const gh = await historyGitHub(14, advanced, synced);
+    const ctx = await buildContext(gh, cfg.forRepo('acme/api'), await getPr(gh, 'acme/api', 14), null, [], cache);
+    assert.deepEqual(ctx.fromMerge, []);
+    assert.doesNotMatch(ctx.prompt, /This PR merges other commits/);
+    assert.match(ctx.prompt, /diff --git a\/c\.ts/);
+  });
+
+  it('moves only the new major on unchanged code to the missed findings section', async () => {
+    const { db, cfg } = fresh('late-fix');
+    assert.ok(cfg.update({ ...cfg.all, models: { ...cfg.models, doubleCheck: false } }).ok);
+    const first = historyJob(db, 16, feature, lateBefore);
+    db.setState(first.id, 'done');
+    const next = historyJob(db, 16, feature, lateAfter, lateBefore);
+    const { router, runs } = fakeRouter({
+      fixcheck: {
+        summary: 'Read the fix.', verdicts: [],
+        findings: [fileFinding('a', 2), fileFinding('c', 3), fileFinding('b', 2, 'major', 'security'), fileFinding('d', 2, 'blocker')],
+        review_confidence: { level: 'high', reason: 'Read the fix.' },
+      },
+    });
+    const gh = await historyGitHub(16, feature, lateAfter);
+    await new ReviewPipeline(gh, cfg, db, router, cache).run(next, new AbortController().signal);
+
+    assert.deepEqual(runs.map((r) => r.purpose), ['fixcheck']);
+    assert.ok(runs[0].prompt.includes(`This PR was reviewed before at ${lateBefore.slice(0, 7)}.`));
+    const findings = db.findings(next.id);
+    assert.deepEqual(findings.map((f) => [f.file, f.severity, f.original_severity, f.status, f.late]), [
+      ['a.ts', 'minor', 'major', 'summary', 1],
+      ['c.ts', 'major', 'major', 'inline', 0],
+      ['b.ts', 'major', 'major', 'inline', 0],
+      ['d.ts', 'blocker', 'blocker', 'inline', 0],
+    ]);
+    const done = db.job(next.id)!;
+    assert.match(done.review_body ?? '', /^\*\*Needs changes\.\*\* .*The new commits add 1 blocker, 2 major\./);
+    assert.match(done.review_body ?? '', /\*\*Missed earlier, not blocking\*\*\n\n- Wrong value in a \(`a\.ts:1`\)/);
+    assert.equal(db.events(next.id).filter((e) => e.message.includes('moved to "Missed earlier, not blocking"')).length, 1);
+  });
+
+  for (const prior of ['none', 'different head'] as const) {
+    it(`reviews the whole rebased PR with ${prior === 'none' ? 'no earlier review' : `an earlier review at a ${prior}`}`, async () => {
+      const { db, cfg } = fresh(`late-${prior}`);
+      assert.ok(cfg.update({ ...cfg.all, models: { ...cfg.models, doubleCheck: false } }).ok);
+      if (prior !== 'none') {
+        await cache.fetchPr('acme/api', 15, lateBefore, 'feature', feature);
+        const first = historyJob(db, 17, feature, lateBefore);
+        db.setState(first.id, 'done', { dry_run: 0, review_state: 'APPROVED' });
+      }
+      const next = historyJob(db, 17, advanced, rebased);
+      const gh = await historyGitHub(17, advanced, rebased);
+      if (prior !== 'none') assert.equal(await cache.isAncestor('acme/api', lateBefore, rebased), false);
+      const { router, runs } = fakeRouter({
+        main: review({ findings: [fileFinding('a', 2), fileFinding('c', 3)] }),
+        security: review(),
+        consistency: review({ related_prs: [] }),
+      });
+      await new ReviewPipeline(gh, cfg, db, router, cache).run(next, new AbortController().signal);
+
+      const prompt = runs.find((r) => r.purpose === 'main')!.prompt;
+      assert.match(prompt, /diff --git a\/a\.ts/);
+      const [a, c] = db.findings(next.id);
+      const done = db.job(next.id)!;
+      assert.equal(done.since_sha, null);
+      assert.equal(c.late, 0);
+      if (prior === 'different head') {
+        assert.ok(prompt.includes(`This PR was reviewed before at ${lateBefore.slice(0, 7)}.`));
+        assert.deepEqual([a.late, a.status, a.severity, a.original_severity], [1, 'summary', 'minor', 'major']);
+        assert.match(done.review_body ?? '', /^\*\*Needs changes\.\*\* 1 major\./);
+        assert.match(done.review_body ?? '', /\*\*Missed earlier, not blocking\*\*/);
+      } else {
+        assert.doesNotMatch(prompt, /This PR was reviewed before/);
+        assert.deepEqual([a.late, a.status, a.severity], [0, 'inline', 'major']);
+        assert.doesNotMatch(done.review_body ?? '', /Missed earlier, not blocking/);
+      }
+    });
+  }
 
   it('treats a job from before the choice existed as code and security', async () => {
     const { db, cfg } = fresh('three');

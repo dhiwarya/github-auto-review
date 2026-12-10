@@ -13,6 +13,11 @@ const toSource = (line: string) => {
   return at < 0 ? { repo: line, path: '' } : { repo: line.slice(0, at).trim(), path: line.slice(at + 1).trim() };
 };
 const fromSource = (s: { repo: string; path: string }) => (s.path ? `${s.repo}:${s.path}` : s.repo);
+const toDecision = (line: string) => {
+  const qualified = /^([\w.-]+\/[\w.-]+):(.*)$/.exec(line);
+  return qualified ? { repo: qualified[1], path: qualified[2].trim() } : { repo: null, path: line.trim() };
+};
+const fromDecision = (d: RepoConfig['context']['decisions'][number]) => d.repo ? `${d.repo}:${d.path}` : d.path;
 const isPattern = (repo: string) => /[*?]/.test(repo);
 
 // "Publish · Strict", as shown beside each repo in the list.
@@ -134,6 +139,7 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
     set((r) => {
       const { dryRun, mode, profile, reviews, docsOnly, followUp, approval, merge, mergeAll, answers, labels, skipAuthors, excludeGlobs, stalePrDays } = structuredClone(from);
       Object.assign(r, { dryRun, mode, profile, reviews, docsOnly, followUp, approval, merge, mergeAll, answers, labels, skipAuthors, excludeGlobs, stalePrDays });
+      r.context.decisions = structuredClone(from.context.decisions);
     });
 
   return (
@@ -191,7 +197,7 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
           </button>
         </div>
         <div className="small muted">
-          {others.length > 0 && 'Copying takes everything except the docs and the context. '}
+          {others.length > 0 && 'Copying includes team decision records and keeps this repo’s docs and other context settings. '}
           Removing a repo also removes its context baseline and uploaded files once you save.
         </div>
       </Section>
@@ -440,6 +446,18 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
             onChange={(v) => set((r) => void (r.context.sources = v.map(toSource)))}
             rows={2}
             placeholder={'your-org/docs\nyour-org/handbook:architecture'}
+          />
+        </Field>
+        <Field
+          label="Team decision records"
+          hint="Files where the team records its decisions. Reviewers search them before questioning a choice. One per line: a path in this repo, or owner/repo:path for another repo. * matches part of a name."
+          error={err('context.decisions')}
+        >
+          <ListInput
+            value={repo.context.decisions.map(fromDecision)}
+            onChange={(v) => set((r) => void (r.context.decisions = v.map(toDecision)))}
+            rows={2}
+            placeholder={'notes/decisions.md\nacme/docs-repo:notes/Package_*'}
           />
         </Field>
         <Field label="Anything every reviewer of this repo should know" error={err('context.notes')}>

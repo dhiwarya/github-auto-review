@@ -201,6 +201,7 @@ export interface Finding {
   verify_reason: string | null;
   status: FindingStatus;
   drop_reason: string | null;
+  late?: number;
   comment_id: number | null;
   outcome: Outcome | null;
   resolved_by_job: number | null;
@@ -240,6 +241,7 @@ export interface Evidence {
   history: { file: string; commits: number }[];
   previousFindings: number;
   discussion: { threadReplies: number; conversation: number } | null; // re-checks only
+  decisions?: string[]; // decision records the model can search in its checkout
   // Consistency reviews only: where the docs were read from, and the other open PRs that
   // change the same files.
   docs?: { paths: string[]; repo: string | null };
@@ -257,13 +259,13 @@ export interface Evidence {
 }
 
 // reviewed: its diff is in the prompt. too_long: the diff didn't fit, the model was told
-// to read the file. excluded: a lock or generated file.
+// to read the file. excluded: a lock or generated file. merged: unchanged from a merged commit.
 export interface EvidenceFile {
   name: string;
   status: string;
   additions: number;
   deletions: number;
-  state: 'reviewed' | 'too_long' | 'excluded';
+  state: 'reviewed' | 'too_long' | 'excluded' | 'merged';
 }
 
 export type StepKind = 'start' | 'command' | 'tool' | 'reasoning' | 'message' | 'output' | 'error';

@@ -4,11 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { Db } from '../src/db.ts';
+import type { RepoCache } from '../src/git/mirror.ts';
 import { SettingsStore } from '../src/settings.ts';
 import { setRepo } from './helpers.ts';
 import type { GitHub } from '../src/github/client.ts';
 import { getLinkedRefs, type PrInfo } from '../src/github/prs.ts';
-import { buildContext } from '../src/review/context.ts';
+import { buildContext, resolveDecisionPaths } from '../src/review/context.ts';
 import { makeBatches } from '../src/review/strict.ts';
 import { materializeSources } from '../src/review/sources.ts';
 import { canonicalRequirements, requirementAssessmentGaps, requirementBlocks } from '../src/review/requirements.ts';
@@ -41,8 +42,43 @@ describe('complete Strict context', () => {
     } } as unknown as GitHub;
     async function issueComments() { return { data: comments.slice(0, 10) }; }
     const cache = { mergeBase: async () => pr.baseSha, history: async () => [], readFile: async (_repo: string, _sha: string, file: string) => file === 'AGENTS.md' ? guideline : null };
-    return { pr, gh, cache: cache as never, issueBody, comments, guideline, setFailure: (value: boolean) => { failIssue = value; }, reads: () => ({ issueReads, commentPages }) };
+    return { pr, gh, cache: cache as unknown as RepoCache, issueBody, comments, guideline, setFailure: (value: boolean) => { failIssue = value; }, reads: () => ({ issueReads, commentPages }) };
   }
+
+  it('keeps the entire diff when a merged commit cannot be compared', async () => {
+    setRepo(cfg, 'acme/api', { profile: 'standard' });
+    const f = fixture();
+    const sources = [{ merge: '1'.repeat(40), source: '2'.repeat(40) }, { merge: '3'.repeat(40), source: '4'.repeat(40) }];
+    f.cache.mergedSources = async () => sources;
+    f.cache.differingPaths = async (_repo, source) => {
+      if (source === sources[1].source) throw new Error('Cannot compare commits');
+      return new Set();
+    };
+    const ctx = await buildContext(f.gh, cfg.forRepo('acme/api'), f.pr, null, [], f.cache);
+    assert.deepEqual(ctx.fromMerge, []);
+    assert.equal(ctx.evidence.diff?.files[0].state, 'reviewed');
+    assert.equal(ctx.changedLines, 2);
+    assert.match(ctx.prompt, /diff --git a\/a\.js b\/a\.js/);
+    assert.doesNotMatch(ctx.prompt, /This PR merges other commits/);
+  });
+
+  it('resolves decision records newest first and skips directory symlinks', async () => {
+    const checkout = path.join(dir, 'checkout');
+    const notes = path.join(checkout, 'notes');
+    const outside = path.join(dir, 'outside');
+    fs.mkdirSync(path.join(notes, 'Package_2026-01-01'), { recursive: true });
+    fs.mkdirSync(path.join(notes, 'Package_2026-02-01'));
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(notes, 'decisions.md'), 'Use the agreed patch base.');
+    fs.writeFileSync(path.join(outside, 'decisions.md'), 'Outside the checkout.');
+    fs.symlinkSync(outside, path.join(notes, 'Package_2026-03-01'), process.platform === 'win32' ? 'junction' : 'dir');
+    const warnings: string[] = [];
+    const decisions = ['notes/Package_*', 'notes/Package_2026-02-0?', 'notes/decisions.md', 'notes/Package_2026-03-01/decisions.md']
+      .map((path) => ({ path, repo: null }));
+    const paths = await resolveDecisionPaths(checkout, decisions, [], (message) => warnings.push(message));
+    assert.deepEqual(paths, ['notes/decisions.md', 'notes/Package_2026-02-01', 'notes/Package_2026-01-01']);
+    assert.deepEqual(warnings, ['Team decision record not found: notes/Package_2026-03-01/decisions.md']);
+  });
 
   it('preserves full PR, issue, guideline and paginated comment text, including content past the old fixed caps', async () => {
     const f = fixture(); const ctx = await buildContext(f.gh, cfg.forRepo('acme/api'), f.pr, null, [], f.cache);

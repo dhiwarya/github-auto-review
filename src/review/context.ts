@@ -1,5 +1,7 @@
 import type { RepoSettings } from '../settings.ts';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import type { RepoCache } from '../git/mirror.ts';
 import type { GitHub } from '../github/client.ts';
 import { changedLineCount } from '../github/diff.ts';
@@ -24,8 +26,10 @@ export interface ReviewContext {
   prFiles: PrFile[]; // every file in the PR, used to validate comment positions
   reviewFiles: PrFile[]; // what this run reviews (all PR files, or just the new commits)
   excluded: string[];
+  fromMerge: string[];
   issues: LinkedIssue[];
   incremental: boolean;
+  incrementalFiles?: PrFile[]; // full delta before filtering to PR files
   large: boolean;
   // Some files' diffs didn't fit; the model was told to read them in the checkout.
   truncated: boolean;
@@ -65,7 +69,7 @@ function issuesSection(issues: LinkedIssue[]): string {
 
 // The re-check's prompt: the findings still open, each with the replies in its thread,
 // and the PR conversation since the last review. Comments the app wrote are left out.
-export function recheckPrompt(pr: PrInfo, findings: Finding[], discussion: PrComment[], issues: LinkedIssue[], prFiles: PrFile[]): string {
+export function recheckPrompt(pr: PrInfo, findings: Finding[], discussion: PrComment[], issues: LinkedIssue[], prFiles: PrFile[], decisions: string[] = []): string {
   const parts: string[] = [];
   parts.push(`# Pull request ${pr.repo}#${pr.number}`);
   parts.push(
@@ -75,20 +79,22 @@ export function recheckPrompt(pr: PrInfo, findings: Finding[], discussion: PrCom
   parts.push(issuesSection(issues));
 
   parts.push(`## Files this PR changes (${prFiles.length})\n${prFiles.map((f) => f.filename).join('\n')}`);
+  if (decisions.length) parts.push(decisionsSection(decisions, false));
   parts.push(openFindingsSection(findings, discussion, prFiles));
   return parts.join('\n\n');
 }
 
 // A fact for the scope decision, so the model doesn't have to take the author's word for it.
-export function fileNote(f: Pick<Finding, 'file'>, prFiles: PrFile[]): string {
+export function fileNote(f: Pick<Finding, 'file'>, prFiles: PrFile[], fromMerge: string[] = []): string {
   if (!f.file) return 'Not tied to a file.';
+  if (fromMerge.includes(f.file)) return 'This file comes unchanged from a merged commit.';
   const changed = prFiles.some((p) => p.filename === f.file || p.previousFilename === f.file);
   return changed ? 'This PR changes this file.' : 'This PR does not change this file.';
 }
 
 // The findings still open, each with the replies in its thread, and the PR conversation
 // since the last review. Comments the app wrote are left out.
-export function openFindingsSection(findings: Finding[], discussion: PrComment[], prFiles: PrFile[]): string {
+export function openFindingsSection(findings: Finding[], discussion: PrComment[], prFiles: PrFile[], fromMerge?: string[]): string {
   const said = discussion.filter((c) => !isOwnComment(c.body));
   const quote = (cs: PrComment[]) => clip(cs.map((c) => `@${c.author} (${c.createdAt}): ${clip(c.body, 2000)}`).join('\n\n'), 8000);
   const list = findings.map((f) => {
@@ -96,7 +102,7 @@ export function openFindingsSection(findings: Finding[], discussion: PrComment[]
     return [
       `### Finding id ${f.id}`,
       `${f.severity} · ${f.category} · ${f.file}${f.line ? `:${f.line}` : ''}`,
-      fileNote(f, prFiles),
+      fileNote(f, prFiles, fromMerge),
       `Title: ${f.title}`,
       `Problem: ${f.problem}`,
       `Evidence:\n${f.evidence}`,
@@ -118,7 +124,7 @@ export async function buildContext(
   sinceSha: string | null,
   previous: Finding[],
   cache: RepoCache,
-  options: { snapshot?: ContextSnapshot | null; recheckOnly?: boolean; priorReview?: { id: number; text: string } } = {},
+  options: { snapshot?: ContextSnapshot | null; recheckOnly?: boolean; priorReview?: { id: number; text: string }; lastReviewedSha?: string | null } = {},
 ): Promise<ReviewContext> {
   const { snapshot, recheckOnly = false } = options;
   const strict = cfg.profile === 'strict';
@@ -126,33 +132,53 @@ export async function buildContext(
   // GitHub's file list stays the reference for where inline comments may go.
   const prFiles = await listPrFiles(gh, pr.repo, pr.number);
   const mergeBase = await cache.mergeBase(pr.repo, pr.baseSha, pr.headSha);
-  let reviewFiles = prFiles;
-  let incremental = false;
-  if (sinceSha && sinceSha !== pr.headSha) {
-    let delta: PrFile[] | null = null;
-    if (await cache.hasCommit(pr.repo, sinceSha)) {
-      // A rebase or force-push means the old commit isn't an ancestor: review everything again.
-      if (await cache.isAncestor(pr.repo, sinceSha, pr.headSha)) delta = await cache.diffFiles(pr.repo, sinceSha, pr.headSha);
-    } else {
-      delta = await compareCommits(gh, pr.repo, sinceSha, pr.headSha); // reviewed before the local copy existed
+  const mergedFiles = new Map<string, string>();
+  let sourcesFromMerges: Awaited<ReturnType<RepoCache['mergedSources']>> = [];
+  if (!strict) {
+    try {
+      sourcesFromMerges = await cache.mergedSources(pr.repo, mergeBase, pr.baseSha, pr.headSha);
+      for (const { source } of sourcesFromMerges) {
+        const differing = await cache.differingPaths(pr.repo, source, pr.headSha);
+        for (const { filename } of prFiles) {
+          if (!differing.has(filename) && !mergedFiles.has(filename)) mergedFiles.set(filename, source);
+        }
+      }
+    } catch {
+      sourcesFromMerges = [];
+      mergedFiles.clear();
     }
+  }
+  const fromMerge = prFiles.filter((f) => mergedFiles.has(f.filename)).map((f) => f.filename);
+  let reviewFiles = prFiles;
+  let incrementalFiles: PrFile[] | undefined;
+  if (sinceSha && sinceSha !== pr.headSha) {
+    const getDelta = async () => {
+      if (await cache.hasCommit(pr.repo, sinceSha)) {
+        // A rebase or force-push means the old commit isn't an ancestor: review everything again.
+        return (await cache.isAncestor(pr.repo, sinceSha, pr.headSha)) ? cache.diffFiles(pr.repo, sinceSha, pr.headSha) : null;
+      }
+      return compareCommits(gh, pr.repo, sinceSha, pr.headSha); // reviewed before the local copy existed
+    };
+    const delta = await getDelta();
     if (delta) {
       // Only files that are still part of the PR; reverted changes don't need review.
       const inPr = new Set(prFiles.map((f) => f.filename));
       reviewFiles = delta.filter((f) => inPr.has(f.filename));
-      incremental = true;
+      incrementalFiles = delta;
     }
   }
+  const incremental = incrementalFiles !== undefined;
 
   // GitHub leaves out the diff of very large files; the local copy has it.
   const diffFrom = incremental ? sinceSha! : mergeBase;
   const promptFiles: PrFile[] = [];
   for (const f of reviewFiles) {
+    if (mergedFiles.has(f.filename)) continue;
     const patch = f.patch ?? (await cache.filePatch(pr.repo, diffFrom, pr.headSha, f.filename, f.previousFilename).catch(() => undefined));
     promptFiles.push({ ...f, patch });
   }
 
-  const excluded = reviewFiles.filter((f) => cfg.isExcludedFile(f.filename)).map((f) => f.filename);
+  const excluded = promptFiles.filter((f) => cfg.isExcludedFile(f.filename)).map((f) => f.filename);
   const included = promptFiles.filter((f) => !cfg.isExcludedFile(f.filename));
   const changedLines = changedLineCount(included);
   const large = changedLines > cfg.limits.largePrLines;
@@ -202,6 +228,24 @@ export async function buildContext(
         'Review only the changes since then (the diff below), plus whether they fix the previously raised findings.',
     );
   }
+  const lastReviewedSha = options.lastReviewedSha;
+  if (!strict && lastReviewedSha && lastReviewedSha !== pr.headSha) {
+    parts.push(
+      `This PR was reviewed before at ${lastReviewedSha.slice(0, 7)}. Raise new findings on lines changed since then. ` +
+        "Something you missed earlier in code that hasn't changed since is shown to the author as not blocking, unless it's a security problem or a blocker, so report it only if it matters.",
+    );
+  }
+  if (sourcesFromMerges.length) {
+    const merges = sourcesFromMerges.map(({ merge, source }) => `merge commit ${merge.slice(0, 7)} brings in ${source.slice(0, 7)}`);
+    const names = fromMerge.slice(0, 20).join(', ');
+    const more = fromMerge.length > 20 ? ` and ${fromMerge.length - 20} more` : '';
+    parts.push(
+      `This PR merges other commits into its branch: ${merges.join(', ')}. ` +
+        `${fromMerge.length} files are exactly as they are in the merged commits, so they are outside this PR's job and left out of the diff below. Don't raise findings on them. ` +
+        "Review the PR's own commits and how merge conflicts were resolved. Where a remaining file's change only repeats what the merged commits already contain, that part is outside this PR's job too." +
+        (names ? `\n\nFiles left out: ${names}${more}.` : ''),
+    );
+  }
   if (large && cfg.profile !== 'strict') {
     parts.push(
       `This is a large change (${changedLines} changed lines). Report only blocker and major findings, at most 10, ` +
@@ -230,7 +274,7 @@ export async function buildContext(
   if (previous.length) {
     parts.push(
       '## Previously raised findings on this PR\n' +
-        previous.map((f) => `- [id ${f.id}] ${f.severity} ${f.category} ${f.file}${f.line ? `:${f.line}` : ''}: ${f.title} (${fileNote(f, prFiles)})`).join('\n') +
+        previous.map((f) => `- [id ${f.id}] ${f.severity} ${f.category} ${f.file}${f.line ? `:${f.line}` : ''}: ${f.title} (${fileNote(f, prFiles, fromMerge)})`).join('\n') +
         '\nDon\'t raise these again. List any the current code fixes in resolved_previous_ids, and any outside this PR\'s job in scope.out_of_scope_previous_ids.',
     );
   }
@@ -244,10 +288,16 @@ export async function buildContext(
     );
   }
 
-  const fileList = reviewFiles
-    .map((f) => `- ${f.filename} (${f.status}, +${f.additions} −${f.deletions})${cfg.isExcludedFile(f.filename) ? ' [excluded: generated or lock file]' : ''}`)
+  const inReview = new Set(reviewFiles.map((f) => f.filename));
+  const listedFiles = [...reviewFiles, ...prFiles.filter((f) => mergedFiles.has(f.filename) && !inReview.has(f.filename))];
+  const fileList = listedFiles
+    .map((f) => {
+      const source = mergedFiles.get(f.filename);
+      const note = source ? ` [same as merged commit ${source.slice(0, 7)}: not reviewed]` : cfg.isExcludedFile(f.filename) ? ' [excluded: generated or lock file]' : '';
+      return `- ${f.filename} (${f.status}, +${f.additions} −${f.deletions})${note}`;
+    })
     .join('\n');
-  parts.push(`## Files in this review (${reviewFiles.length})\n${fileList}`);
+  parts.push(`## Files in this review (${listedFiles.length})\n${fileList}`);
 
   const contextPrompt = parts.join('\n\n');
   let diff = '';
@@ -269,12 +319,12 @@ export async function buildContext(
       headSha: pr.headSha,
       sinceSha: incremental ? sinceSha : null,
       prFiles: prFiles.length,
-      files: reviewFiles.map((f) => ({
+      files: listedFiles.map((f) => ({
         name: f.filename,
         status: f.status,
         additions: f.additions,
         deletions: f.deletions,
-        state: cfg.isExcludedFile(f.filename) ? 'excluded' : omitted.includes(f.filename) ? 'too_long' : 'reviewed',
+        state: mergedFiles.has(f.filename) ? 'merged' : cfg.isExcludedFile(f.filename) ? 'excluded' : omitted.includes(f.filename) ? 'too_long' : 'reviewed',
       })),
       changedLines,
       diffChars: diff.length,
@@ -296,8 +346,10 @@ export async function buildContext(
     prFiles,
     reviewFiles: promptFiles,
     excluded,
+    fromMerge,
     issues,
     incremental,
+    incrementalFiles,
     large,
     truncated: omitted.length > 0,
     changedLines,
@@ -319,7 +371,7 @@ export async function buildContext(
 const VERIFY_FILE_CHARS = 60_000;
 const VERIFY_DIFF_CHARS = 200_000;
 const VERIFY_LISTED_FILES = 300;
-export function verifyPrompt(ctx: Pick<ReviewContext, 'pr' | 'prFiles' | 'reviewFiles'>, files: string[], findings: string): string {
+export function verifyPrompt(ctx: Pick<ReviewContext, 'pr' | 'prFiles' | 'reviewFiles'>, files: string[], findings: string, decisions: string[] = []): string {
   const wanted = new Set(files.filter(Boolean));
   let diff = '';
   const unshown: string[] = [];
@@ -339,8 +391,79 @@ export function verifyPrompt(ctx: Pick<ReviewContext, 'pr' | 'prFiles' | 'review
       'Only the changes to the files with findings are shown. The rest of the PR, and the whole repository, are in the checkout: read whatever you need to decide.',
       unshown.length ? `These files with findings didn't fit above; read them in the checkout: ${unshown.join(', ')}.` : '',
     ].filter(Boolean).join(' '),
+    ...(decisions.length ? [decisionsSection(decisions, false)] : []),
     `## Findings to check\n\n${findings}`,
   ].join('\n\n');
+}
+
+function matchesSegment(pattern: string[], name: string): boolean {
+  const chars = Array.from(name);
+  let patternIndex = 0;
+  let nameIndex = 0;
+  let star = -1;
+  let starEnd = 0;
+  while (nameIndex < chars.length) {
+    if (pattern[patternIndex] === '*') {
+      star = patternIndex++;
+      starEnd = nameIndex;
+    } else if (pattern[patternIndex] === '?' || pattern[patternIndex] === chars[nameIndex]) {
+      patternIndex++;
+      nameIndex++;
+    } else if (star >= 0) {
+      // Try giving the last wildcard one more character.
+      patternIndex = star + 1;
+      nameIndex = ++starEnd;
+    } else {
+      return false;
+    }
+  }
+  return pattern.slice(patternIndex).every((c) => c === '*');
+}
+
+export async function resolveDecisionPaths(
+  checkoutDir: string,
+  decisions: RepoSettings['decisions'],
+  external: { repo: string; dir: string }[],
+  warn: (message: string) => void,
+): Promise<string[]> {
+  const resolved = new Set<string>();
+  for (const record of decisions) {
+    const repo = record.repo?.toLowerCase();
+    const source = repo ? external.find((r) => r.repo.toLowerCase() === repo) : undefined;
+    if (repo && !source) continue; // A failed checkout already logged a warning.
+
+    const segments = [source?.dir, record.path].filter(Boolean).join('/').split('/').filter((s) => s && s !== '.');
+    let matches = [''];
+    for (const [i, segment] of segments.entries()) {
+      const pattern = /[*?]/.test(segment) ? Array.from(segment) : null;
+      const next: string[] = [];
+      for (const dir of matches) {
+        const names = pattern ? (await fs.readdir(path.join(checkoutDir, dir)).catch(() => [])).filter((name) => matchesSegment(pattern, name)) : [segment];
+        for (const name of names) {
+          const relative = dir ? `${dir}/${name}` : name;
+          // Check each segment before descending so a link cannot take the search outside the checkout.
+          const entry = await fs.lstat(path.join(checkoutDir, relative)).catch(() => null);
+          if (entry?.isDirectory() || (i === segments.length - 1 && entry?.isFile())) next.push(relative);
+        }
+      }
+      matches = next;
+    }
+    if (!matches.length) warn(`Team decision record not found: ${record.repo ? `${record.repo}:` : ''}${record.path}`);
+    for (const match of matches) resolved.add(match || '.');
+  }
+  return [...resolved].sort().reverse().slice(0, 20);
+}
+
+export function decisionsSection(paths: string[], hasScope = true): string {
+  const list = paths.map((p) => `- ${p.replaceAll('\n', '\\n').replaceAll('\r', '\\r')}`).join('\n');
+  return [
+    "## The team's recorded decisions",
+    "These files record decisions the team has made. Search them (for example rg -n -i 'keyword' <paths>) before raising a finding about a design choice, a version or commit to build on, the scope of work, or a process step:",
+    fence('decision-paths', list),
+    "A choice one of these records settles is not a finding, unless the PR goes against the record. If two records disagree, the later one counts. " +
+      (hasScope ? 'If you think a recorded decision is itself wrong, put that in scope.left_out instead of raising a finding. ' : '') +
+      'Where this PR changes one of these files, that change is part of what you review.',
+  ].join('\n');
 }
 
 export function docsSection(docs: { paths: string[]; notes: string } | null, external: { repo: string; dir: string }[]): string {

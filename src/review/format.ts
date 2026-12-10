@@ -14,8 +14,24 @@ const MAX_REASONS = 2;
 const oneLine = (text: string) => text.replace(/\s*\n+\s*/g, ' ').trim();
 const sentence = (text: string) => {
   const t = oneLine(text);
-  return !t ? '' : `${t[0].toUpperCase()}${t.slice(1)}${/[.!?:)`"]$/.test(t) ? '' : '.'}`;
+  return !t ? '' : `${t[0].toUpperCase()}${t.slice(1)}${/[.!?…:)`"]$/.test(t) ? '' : '.'}`;
 };
+const sentences = new Intl.Segmenter('en', { granularity: 'sentence' });
+function capped(text: string, max: number): string {
+  const t = sentence(text);
+  if (t.length <= max) return t;
+
+  let end = 0;
+  for (const { segment, index } of sentences.segment(t)) {
+    const next = index + segment.trimEnd().length;
+    if (next >= max) break; // Leave space for the ellipsis.
+    end = next;
+  }
+  if (end) return `${t.slice(0, end)}…`;
+  const start = t.slice(0, max - 1);
+  const words = /\s/.test(t[max - 1]) ? start.trimEnd() : start.replace(/\s*\S*$/, '');
+  return `${words}…`;
+}
 const short = (text: string, max = 120) => {
   const t = oneLine(text);
   return t.length <= max ? t : `${t.slice(0, max - 1).replace(/\s+\S*$/, '')}…`;
@@ -28,8 +44,21 @@ const label = (f: Finding) => `**${SEVERITY_LABEL[f.severity]}${unverified(f) ? 
 const where = (f: Finding, withLine = true) => (f.file ? ` (\`${f.file}${withLine && f.line ? `:${f.line}` : ''}\`)` : '');
 const serious = (f: Finding) => f.severity === 'blocker' || f.severity === 'major';
 
+function problemAndFix(f: Finding): string {
+  const suggestion = capped(f.suggestion, 300);
+  return [capped(f.problem, 450), suggestion ? `**Fix:** ${suggestion}` : ''].filter(Boolean).join(' ');
+}
+
+function summaryFinding(f: Finding): string[] {
+  const title = `- ${label(f)} ${oneLine(f.title)}${where(f)}`;
+  const marker = `  ${findingMarker(f.id)}`;
+  if (serious(f)) return [title, `  ${problemAndFix(f)}`, marker];
+  const suggestion = capped(f.suggestion, 160);
+  return [suggestion ? `${title}: ${suggestion}` : title, marker];
+}
+
 export function inlineBody(f: Finding): string {
-  return [`${label(f)} ${f.title}`, '', f.problem, '', `**Suggestion:** ${f.suggestion}`, findingMarker(f.id)].join('\n');
+  return [`${label(f)} ${oneLine(f.title)}`, '', problemAndFix(f), '', findingMarker(f.id)].join('\n');
 }
 
 // "2 blockers, 1 major, 3 minor"
@@ -169,7 +198,7 @@ function outsideSentence(n: number): string {
 
 function outsideSection(items: { finding: Finding; reason: string }[]): string[] {
   if (!items.length) return [];
-  return ['**Outside this PR**', '', ...items.map(({ finding: f, reason }) => `- ${oneLine(f.title)}${where(f, false)}${reason.trim() ? `: ${sentence(reason)}` : ''}`), ''];
+  return ['**Outside this PR**', '', ...items.map(({ finding: f, reason }) => `- ${oneLine(f.title)}${where(f, false)}${reason.trim() ? `: ${capped(reason, 160)}` : ''}`), ''];
 }
 
 // Earlier findings a person replied are out of scope or not blocking: taken on their word
@@ -183,11 +212,25 @@ function acceptedSentence(n: number): string {
 
 function acceptedSection(items: { finding: Finding; reason: string }[]): string[] {
   if (!items.length) return [];
-  return ['**Not blocking, as replied**', '', ...items.map(({ finding: f, reason }) => `- ${oneLine(f.title)}${where(f, false)}${reason.trim() ? `: ${sentence(reason)}` : ''}`), ''];
+  return ['**Not blocking, as replied**', '', ...items.map(({ finding: f, reason }) => `- ${oneLine(f.title)}${where(f, false)}${reason.trim() ? `: ${capped(reason, 160)}` : ''}`), ''];
 }
 
 function footer(marker: string, parts: string[]): string[] {
   return [marker, '', `<sub>${parts.filter(Boolean).join(' · ')}</sub>`];
+}
+
+function mergedFilesNote(files?: string[]): string {
+  if (!files?.length) return '';
+  return `Left out ${plural(files.length, 'file')} that ${files.length === 1 ? 'comes' : 'come'} unchanged from merged commits`;
+}
+
+function missedEarlierSection(findings: Finding[]): string[] {
+  const late = findings.filter((f) => f.late && f.status !== 'dropped');
+  if (!late.length) return [];
+  return ['**Missed earlier, not blocking**', '', ...late.flatMap((f) => {
+    const suggestion = capped(f.suggestion, 160);
+    return [`- ${oneLine(f.title)}${where(f)}${suggestion ? `: ${suggestion}` : ''}`, `  ${findingMarker(f.id)}`];
+  }), ''];
 }
 
 export interface SummaryInput {
@@ -208,11 +251,12 @@ export interface SummaryInput {
   outOfScope?: Finding[]; // from earlier reviews, outside the PR's job
   large: boolean;
   excluded: string[];
+  fromMerge?: string[];
   complete?: boolean; // Strict: false when some parts weren't checked
 }
 
 export function summaryBody(s: SummaryInput, d: Decision): string {
-  const findings = s.findings.filter((f) => f.status !== 'dropped');
+  const findings = s.findings.filter((f) => f.status !== 'dropped' && !f.late);
   const questions = distinctQuestions(s.questions);
   const why = d.approve ? { reasons: [], questions: false } : authorReasons(d.notes, { findings, questions, doubts: s.doubts, specStatus: s.specStatus, large: s.large });
   const held = why.reasons.length > 0 || why.questions;
@@ -226,15 +270,10 @@ export function summaryBody(s: SummaryInput, d: Decision): string {
   // Findings on a changed line are inline comments; the rest are listed here.
   const general = findings.filter((f) => f.status === 'summary' || (f.status === 'inline' && f.line === null));
   if (general.length) {
-    out.push(general.some(serious) ? '**Needs fixing**' : '**Suggestions**', '');
-    for (const f of general) {
-      out.push(`- ${label(f)} ${oneLine(f.title)}${where(f)}`);
-      out.push(`  ${[sentence(f.problem), sentence(f.suggestion)].filter(Boolean).join(' ')}`);
-      out.push(`  ${findingMarker(f.id)}`);
-    }
-    out.push('');
+    out.push(general.some(serious) ? '**Needs fixing**' : '**Suggestions**', '', ...general.flatMap(summaryFinding), '');
   }
 
+  out.push(...missedEarlierSection(s.findings));
   if (held) out.push(...notApproving(why.reasons, why.questions ? questions : []));
   if (questions.length && !why.questions) out.push('**Questions**', '', ...questions.map((q) => `- ${q}`), '');
   out.push(...headsUp(s.related));
@@ -245,6 +284,7 @@ export function summaryBody(s: SummaryInput, d: Decision): string {
     partial ? "Some parts weren't checked" : '',
     s.large ? 'Large change: only the highest risks were checked' : '',
     s.excluded.length ? `Skipped ${plural(s.excluded.length, 'generated or lock file')}` : '',
+    mergedFilesNote(s.fromMerge),
   ];
   out.push(...footer(`<!-- ai-review sha=${s.headSha} job=${s.jobId} -->`, notes));
   return out.join('\n');
@@ -278,12 +318,12 @@ export function recheckBody(r: RecheckInput, d: Decision): string {
     out.push('**Still open**', '');
     for (const { finding: f, reason } of r.open) {
       out.push(`- ${label(f)} ${oneLine(f.title)}${where(f)}`);
-      if (reason.trim()) out.push(`  ${sentence(reason)}`);
+      if (reason.trim()) out.push(`  ${capped(reason, 200)}`);
     }
     out.push('');
   }
   if (r.resolved.length) {
-    out.push('**Resolved**', '', ...r.resolved.map(({ finding: f, reason }) => `- ${oneLine(f.title)}${where(f, false)}${reason.trim() ? `: ${sentence(reason)}` : ''}`), '');
+    out.push('**Resolved**', '', ...r.resolved.map(({ finding: f }) => `- ${oneLine(f.title)}`), '');
   }
   out.push(...outsideSection(outside));
   out.push(...acceptedSection(accepted));
@@ -305,12 +345,13 @@ export interface FixCheckInput {
   outOfScope?: { finding: Finding; reason: string }[]; // from earlier reviews, outside the PR's job
   accepted?: { finding: Finding; reason: string }[]; // from earlier reviews, not blocking as a person replied
   excluded: string[];
+  fromMerge?: string[];
 }
 
 // A follow-up after the author pushed new commits: which earlier findings are fixed, which
 // are still open, and anything serious the new commits add.
 export function fixCheckBody(r: FixCheckInput, d: Decision): string {
-  const fresh = r.findings.filter((f) => f.status !== 'dropped');
+  const fresh = r.findings.filter((f) => f.status !== 'dropped' && !f.late);
   const stillOpen = r.open.map((o) => o.finding);
   const all = [...stillOpen, ...fresh];
   // Open findings are listed below, so the reasons don't repeat them.
@@ -343,22 +384,17 @@ export function fixCheckBody(r: FixCheckInput, d: Decision): string {
     out.push('**Still open**', '');
     for (const { finding: f, reason } of r.open) {
       out.push(`- ${label(f)} ${oneLine(f.title)}${where(f)}`);
-      if (reason.trim()) out.push(`  ${sentence(reason)}`);
+      if (reason.trim()) out.push(`  ${capped(reason, 200)}`);
     }
     out.push('');
   }
   const general = fresh.filter((f) => f.status === 'summary' || (f.status === 'inline' && f.line === null));
   if (general.length) {
-    out.push('**New in these commits**', '');
-    for (const f of general) {
-      out.push(`- ${label(f)} ${oneLine(f.title)}${where(f)}`);
-      out.push(`  ${[sentence(f.problem), sentence(f.suggestion)].filter(Boolean).join(' ')}`);
-      out.push(`  ${findingMarker(f.id)}`);
-    }
-    out.push('');
+    out.push('**New in these commits**', '', ...general.flatMap(summaryFinding), '');
   }
+  out.push(...missedEarlierSection(r.findings));
   if (r.resolved.length) {
-    out.push('**Fixed**', '', ...r.resolved.map(({ finding: f, reason }) => `- ${oneLine(f.title)}${where(f, false)}${reason.trim() ? `: ${sentence(reason)}` : ''}`), '');
+    out.push('**Fixed**', '', ...r.resolved.map(({ finding: f }) => `- ${oneLine(f.title)}`), '');
   }
   out.push(...outsideSection(outside));
   out.push(...acceptedSection(accepted));
@@ -367,6 +403,7 @@ export function fixCheckBody(r: FixCheckInput, d: Decision): string {
   out.push(...footer(`<!-- ai-review sha=${r.headSha} job=${r.jobId} -->`, [
     `Follow-up check of \`${r.headSha.slice(0, 7)}\`: the changes since \`${r.sinceSha.slice(0, 7)}\``,
     r.excluded.length ? `Skipped ${plural(r.excluded.length, 'generated or lock file')}` : '',
+    mergedFilesNote(r.fromMerge),
   ]));
   return out.join('\n');
 }

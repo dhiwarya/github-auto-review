@@ -246,6 +246,15 @@ describe('re-checking open findings', () => {
       exists: async () => true,
       fetchPr: async () => {},
       worktree: async () => ({ dir, cleanup: async () => {} }),
+      fetchDefault: async (repo: string) => {
+        if (repo === 'acme/missing-docs') throw new Error('Repository unavailable');
+        return HEAD;
+      },
+      worktreeAt: async (_repo: string, _sha: string, dest: string) => {
+        fs.mkdirSync(path.join(dest, 'notes'), { recursive: true });
+        fs.writeFileSync(path.join(dest, 'notes', 'decisions.md'), 'Use the agreed patch base.');
+        return { dir: dest, cleanup: async () => fs.rmSync(dest, { recursive: true, force: true }) };
+      },
       mergeBase: async () => jobRow.base_sha, history: async () => [], readFile: async () => null,
     };
     const job = db.insertJob({ ...jobRow, kind: 'recheck', since_sha: HEAD, mode });
@@ -282,7 +291,12 @@ describe('re-checking open findings', () => {
   });
 
   it('requests changes while a blocker is still open, and resolves what no longer holds', async () => {
-    const { sent, job, prompts } = await recheck(
+    setRepo(cfg, 'acme/api', { context: { decisions: [
+      { repo: 'acme/docs-repo', path: 'notes/decisions.md' },
+      { repo: 'acme/missing-docs', path: 'notes/decisions.md' },
+      { path: 'notes/missing.md' },
+    ] } });
+    const { sent, job, prompts, events } = await recheck(
       [
         { id: blocker.id, status: 'open', reason: 'Still crashes on empty input.' },
         { id: minor.id, status: 'resolved', reason: 'The name matches the issue.' },
@@ -298,15 +312,21 @@ describe('re-checking open findings', () => {
     const body = String(sent.reviews[0].body);
     assert.match(body, /^\*\*No new commits since my last review\.\*\* 1 finding is still open: 1 blocker\./);
     assert.match(body, /\*\*Still open\*\*\n\n- \*\*Blocker:\*\* Crash \(`a\.js:3`\)\n {2}Still crashes on empty input\./);
-    assert.match(body, /\*\*Resolved\*\*\n\n- Naming \(`b\.js`\): The name matches the issue\./);
+    assert.match(body, /\*\*Resolved\*\*\n\n- Naming\n/);
     assert.match(body, /<sub>Re-check of `aaaaaaa`<\/sub>$/);
     assert.equal(db.findings(earlier.id).find((f) => f.id === minor.id)?.resolved_by_job, job.id);
     assert.equal(db.findings(earlier.id).find((f) => f.id === blocker.id)?.resolved_by_job, null);
     assert.match(prompts[0], /This is intentional, please resolve\./, "the author's reply in the finding's thread is in the prompt");
+    assert.match(prompts[0], /## The team's recorded decisions[\s\S]*- \.external-docs\/docs-repo\/notes\/decisions\.md/);
+    assert.doesNotMatch(prompts[0], /Use the agreed patch base\./);
+    assert.ok(events.includes('Team decision record not found: notes/missing.md'));
+    assert.ok(events.some((message) => message.startsWith("Couldn't read the docs repository acme/missing-docs")));
+    assert.equal(fs.existsSync(path.join(dir, '.external-docs', 'docs-repo')), false);
     const evidence = db.evidence(job.id);
     assert.equal(evidence?.diff, null, 'a re-check reads no diff');
     assert.deepEqual(evidence?.discussion, { threadReplies: 1, conversation: 0 });
     assert.equal(evidence?.previousFindings, 2);
+    assert.deepEqual(evidence?.decisions, ['.external-docs/docs-repo/notes/decisions.md']);
   });
 
   it('comments when only minors and nits are still open', async () => {

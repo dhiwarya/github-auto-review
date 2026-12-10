@@ -186,7 +186,8 @@ describe('posting a review', () => {
     const crash = db.findings(jobId).find((f) => f.title === 'Crash')!;
     assert.equal(crash.comment_id, 500);
     assert.equal(crash.outcome, 'pending');
-    assert.match(crash.posted_body ?? '', /^\*\*Minor:\*\* Crash/, 'keeps the exact text it posted');
+    assert.equal(crash.posted_body, `**Minor:** Crash\n\nP. **Fix:** S.\n\n<!-- ai-finding:${crash.id} -->`);
+    assert.equal((review.comments as { body: string }[])[0].body, crash.posted_body, 'keeps the exact text it posted');
     assert.equal(db.findings(jobId).find((f) => f.title === 'Refuted')?.outcome, null, 'dropped findings are never posted');
   });
 
@@ -237,6 +238,26 @@ describe('posting a review', () => {
     const job = await pipeline(gh).postDryRun(jobId, 'publish');
     assert.equal(sent.reviews[0].event, 'APPROVE');
     assert.equal(job.approve_note, null);
+  });
+
+  it('keeps approval available when the only current and earlier findings are late', async () => {
+    db.run("UPDATE findings SET status = 'dropped' WHERE job_id = ?", jobId);
+    const earlier = db.insertJob({
+      repo: 'acme/api', pr_number: 1, pr_title: '', pr_url: '', author: 'author', head_sha: 'c'.repeat(40), base_sha: '', since_sha: null,
+      mode: 'publish', source: 'manual', dry_run: 0, state: 'done', additions: 1, deletions: 0, changed_files: 1,
+    });
+    for (const id of [earlier.id, jobId]) {
+      db.insertFinding({
+        ...base, job_id: id, category: 'bug', severity: 'minor', original_severity: 'major', file: 'a.ts', line: 3, title: 'Wrong value',
+        status: 'summary', late: 1,
+      });
+    }
+    db.updateJob(jobId, { confidence: 'medium' });
+    const { gh } = fakeGitHub();
+    const preview = await pipeline(gh).previewPost(jobId);
+    assert.equal(preview.approveNote, null);
+    assert.equal(preview.inline, 0);
+    assert.equal(preview.inSummary, 1);
   });
 
   it('never approves a PR that tried to get a credential out of the reviewer', async () => {

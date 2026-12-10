@@ -219,13 +219,34 @@ export class RepoCache {
     return (await this.git(repo, ['merge-base', a, b])).trim();
   }
 
-  async isAncestor(repo: string, ancestor: string, sha: string): Promise<boolean> {
+  async isAncestor(repo: string, ancestor: string, sha: string, throwOnError = false): Promise<boolean> {
     try {
       await this.git(repo, ['merge-base', '--is-ancestor', ancestor, sha]);
       return true;
-    } catch {
+    } catch (err) {
+      if (throwOnError && (err as { code?: number }).code !== 1) throw err;
       return false;
     }
+  }
+
+  async mergedSources(repo: string, mergeBase: string, baseSha: string, headSha: string): Promise<{ merge: string; source: string }[]> {
+    const merges = await this.git(repo, ['rev-list', '--first-parent', '--merges', '--parents', `${mergeBase}..${headSha}`]);
+    const seen = new Set<string>();
+    const sources: { merge: string; source: string }[] = [];
+    for (const line of merges.trim().split('\n').filter(Boolean)) {
+      const [merge, , ...parents] = line.split(' ');
+      for (const source of parents) {
+        if (seen.has(source)) continue;
+        seen.add(source);
+        if (!await this.isAncestor(repo, source, baseSha, true)) sources.push({ merge, source });
+      }
+    }
+    return sources;
+  }
+
+  async differingPaths(repo: string, a: string, b: string): Promise<Set<string>> {
+    const out = await this.git(repo, ['diff', '--no-renames', '--name-only', '-z', a, b]);
+    return new Set(out.split('\0').filter(Boolean));
   }
 
   // The unified diff of one file between two commits (3 lines of context, like GitHub).

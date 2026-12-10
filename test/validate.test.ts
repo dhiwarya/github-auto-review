@@ -70,6 +70,12 @@ describe('parsePatch', () => {
 });
 
 describe('placeFindings', () => {
+  it('drops a finding on a file unchanged from a merged commit', () => {
+    const [f] = placeFindings([candidate({})], { ...opts, fromMerge: new Set(['src/user.ts']) });
+    assert.equal(f.status, 'dropped');
+    assert.equal(f.drop_reason, "the file comes unchanged from a merged commit, outside this PR's job");
+  });
+
   it('keeps a finding on a changed line inline', () => {
     const [f] = placeFindings([candidate({})], opts);
     assert.equal(f.status, 'inline');

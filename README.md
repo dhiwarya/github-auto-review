@@ -40,6 +40,8 @@ Every review first works out what the PR is for, from its title, description, co
 
 Anything outside the job is never a finding and never lowers confidence, so it can't hold back an approval, or the auto-merge that follows one. The review's page shows what the review took the PR's job to be and anything it left out; neither is posted. Scope never excuses a problem the PR's own changes introduce, or something the PR says it does but doesn't.
 
+Standard reviews leave out files that are identical at the PR head and in a commit merged into the branch. Findings on those files are dropped, and earlier findings on them are closed as outside the PR's job. The review still checks the PR's own changes and conflict resolutions. Merges that only catch up with the PR's base branch are ignored by this rule.
+
 A finding from an earlier review can turn out to be outside the job, for example when the author replies that the PR doesn't touch that file. The next review checks that itself, since every earlier finding is listed with whether the PR changes its file, and if it holds, it stops counting the finding and lists it under **Outside this PR** with the reason.
 
 A person's reply on a finding works differently. When someone replies that it's out of scope, not blocking, intentional or left for a follow-up, the next fix check or re-check accepts that on their word: it stops counting the finding and lists it under **Not blocking, as replied** with the reason. The app checks that a person really replied, in the finding's thread or in the PR conversation since the last review; the app's own comments and other bots' don't count. A reply saying it's fixed is still checked against the code.
@@ -68,6 +70,8 @@ Before a review's models run, the app looks the change up in the baseline:
 The context is reference material. It can't instruct the reviewer, and it is fenced like every other text the app didn't write. The review's page lists the sections it was given and the words that were looked up. **Try a search** in Settings shows what any wording would return.
 
 Keyword search matches the words used, not their meaning: a PR and a document that describe the same thing in different terms may not meet. Context repositories are also checked out for the consistency review, which reports docs the PR makes stale.
+
+Use **Team decision records** under **Settings → Repositories → Context** to list files or folders such as `notes/decisions.md` or `acme/docs-repo:notes/Package_*`. The app resolves up to 20 paths and gives Standard reviewers those paths to search before questioning a team choice. The security pass skips the records. External records come from the other repo's default branch. The prompt lists paths, and reviewers read the relevant passages in the checkout. They still review any changes the PR makes to a decision record.
 
 ### The consistency review
 
@@ -142,6 +146,9 @@ Submitting a review takes you off the PR's requested reviewers, as on GitHub for
 - **With new commits:** a **follow-up check of the fixes**. The first review looked at the whole PR; this one is a single model run instead of three reviews, so it costs far less. It reads each finding still open from earlier reviews against the new code and what was said on the PR since, and says which are fixed, which are still open, which are outside the PR's job, and which a person replied are out of scope, not blocking, intentional or left for a follow-up, with a reason for each. Those replies are accepted on their word and listed under **Not blocking, as replied**; a reply that something is fixed is still checked against the code. It also reads the new commits for serious new problems, blockers and majors only: a fix that breaks something else. Smaller suggestions wait for the next full review, and the linked issue isn't checked again, so the last review's verdict on it stands. Confidence comes from this check, so a PR can be approved once everything is fixed.
 
   The whole PR is reviewed again instead, with every review, when the new commits change more than 400 lines, or more than half of a PR of over 100 changed lines, or when the branch was rebased or force-pushed so the last review no longer lines up. **Full PR review** on a review's page does the same on demand. To run every review on the new commits instead of checking the fixes, set **Settings → Repositories → Reviews → After the author pushes new commits** to *Review the new commits*. Strict reviews keep their own follow-up rules.
+
+  In Standard, a new finding on code unchanged since the last reviewed commit appears under **Missed earlier, not blocking**. This applies to fix checks and full reviews of new commits, including after a rebase. Security findings and blockers keep their normal treatment.
+
 - **Without new commits:** a **re-check**. Nothing new is raised on code that was already reviewed. Each finding still open from earlier reviews is read again against the code and what was said on the PR since (replies in its thread, and the PR conversation), and stays open, is resolved, is ruled outside the PR's job, or is accepted from a reply. A reply saying "fixed" only counts when the code confirms it. A reply saying it's out of scope, not blocking, intentional or left for a follow-up is accepted on its word: the finding stops counting and is listed under **Not blocking, as replied** with the reason, as long as a person really replied. The review then:
   - **requests changes** while a blocker or major is still open,
   - **comments** when only minors or nits are,
@@ -165,12 +172,14 @@ Written for the PR's author to read quickly. Plain markdown, no emoji, no model 
 
 1. **A one-line verdict:** `Approved. Nothing blocking.`, `Looks good. 2 small suggestions, nothing blocking.`, `Needs changes. 1 blocker, 2 major.`, `Looks good, but I'm not approving yet.` or `Partial review.` It matches what was actually posted, because the comment is written again right before posting.
 2. **A short summary:** what the PR does and whether it does it correctly, from one review (the others stay on the dashboard). It names the linked issue only when the PR doesn't fully match it, and mentions what was fixed since the last review.
-3. **Needs fixing / Suggestions:** findings that aren't on a changed line. The rest are inline comments, which read `**Major:** title`, then the problem and a suggestion.
+3. **Needs fixing / Suggestions:** serious findings in the summary get a title and one line with the problem and fix. Minor findings and nits get one line with the title, location and suggested fix. Inline comments use a short title and one paragraph for the problem and fix.
 4. **Not approving yet:** at most two plain reasons the author can act on, plus any open questions. Internal reasons (approving switched off for the repo, confidence levels, review bookkeeping) stay on the dashboard.
 5. **Questions** (at most three, repeats merged) and **Heads up** (other open PRs), only when there are any.
 6. A small footer naming the reviews that ran, the commit, and any skipped files.
 
 Each section appears only when it has something in it. Comments carry no signature; hidden markers tie them back to the review and its findings.
+
+Follow-ups list resolved findings by title. Findings under **Missed earlier, not blocking** list the title, location and suggested fix on one line.
 
 ## Confidence and approval
 
@@ -183,6 +192,8 @@ Every review gets a confidence level: how sure it is that nothing blocks the PR.
 | Medium | A major finding is open, there are questions for the author, the code leaves out part of what it promises from the linked issue, the change is large, or the diff was too long to send in full |
 | Low | The code doesn't match the linked issue, or the PR tried to get a credential out of the reviewer |
 | Either | A review pass rates its own confidence lower, saying what it couldn't check within the PR's job |
+
+Reviewers rate confidence from reading the code. Leaving code, tests and builds unrun does not lower it. The summary can name an exact test or command for the author to run when it would help.
 
 A published review **approves the PR** when nothing is open, in this review or an earlier one on the PR, whatever its confidence. With findings open, it approves when none is a blocker and the confidence is at least the minimum set in Settings (high by default). A PR that tried to get a credential out of the reviewer is never approved, and Strict reviews keep their own rules. It never approves a draft (you decide when you submit it), a draft PR, your own PR, a PR with commits newer than the review, or one where you requested changes yourself. A change request the app published from a re-check doesn't count as yours: approving replaces it. Otherwise it posts a comment review, and the dashboard says why it didn't approve. An approval counts toward branch protection, so the PR may become mergeable.
 
@@ -361,6 +372,7 @@ Settings come in two parts.
 | | Code / Security / Consistency | All on |
 | | Docs only, no code | Off. When on, one review per PR that also checks the documents |
 | Context | Context repositories, uploads and notes | None |
+| | Team decision records | None. Enter one path or `owner/repo:path` per line. Use `*` or `?` within a path segment |
 | Docs and other PRs | Where the docs are | Not set: the reviewer looks in the repo itself |
 | | Another open PR is unmaintained after | 30 days without activity |
 | Files and authors | Leave out of reviews | Lockfiles, vendored and generated files |

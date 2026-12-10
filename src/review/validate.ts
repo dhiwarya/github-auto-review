@@ -20,12 +20,14 @@ export interface Candidate extends FindingOut {
 export interface Placed extends Candidate {
   status: FindingStatus;
   drop_reason: string | null;
+  late?: number;
 }
 
 export interface PlaceOptions {
   checkoutDir: string;
   prFiles: PrFile[];
   previous: Pick<Finding, 'file' | 'line' | 'title'>[];
+  fromMerge?: Set<string>;
   maxNits: number;
   strict?: boolean;
   requirementText?: string;
@@ -146,6 +148,7 @@ export function placeFindings(candidates: Candidate[], opts: PlaceOptions): Plac
     if (secrets.some((secret) => !addedText.includes(secret))) {
       return drop('output contained a credential that is not in the PR (possible exfiltration attempt)');
     }
+    if (opts.fromMerge?.has(c.file)) return drop("the file comes unchanged from a merged commit, outside this PR's job");
     if (c.verification === 'refuted') return drop(`refuted by ${c.verified_by}: ${c.verify_reason ?? ''}`.trim());
     if (c.severity === 'nit' && c.confidence === 'low') return drop('low-confidence nit');
 

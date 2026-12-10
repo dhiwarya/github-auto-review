@@ -16,21 +16,48 @@ const input = (over: Partial<SummaryInput> = {}): SummaryInput => ({
 });
 const summary = (over: Partial<SummaryInput> = {}, d: Partial<Decision> = {}) => summaryBody(input(over), decide(d));
 
+const late = finding(7, 'minor', { status: 'summary', late: 1 });
+const missed = '**Missed earlier, not blocking**\n\n- Title 7 (`src/a.ts:3`): Check for empty.\n  <!-- ai-finding:7 -->';
+
 const EMOJI = /\p{Extended_Pictographic}/u;
 const issue = (number: number, repo = 'acme/api') => ({ repo, number, url: 'u', title: '', body: '', comments: [], linkedBy: 'mentioned' as const });
 
 describe('comment format', () => {
   it('writes inline comments plainly, unsigned, with a hidden marker', () => {
     const body = inlineBody(finding(12, 'blocker'));
-    assert.equal(body, '**Blocker:** Title 12\n\nIt breaks\nwhen empty\n\n**Suggestion:** Check for empty.\n<!-- ai-finding:12 -->');
+    assert.equal(body, '**Blocker:** Title 12\n\nIt breaks when empty. **Fix:** Check for empty.\n\n<!-- ai-finding:12 -->');
     assert.doesNotMatch(body, EMOJI);
     assert.doesNotMatch(body, /AI-assisted|Auto Reviewer|gpt-6|confidence/i, 'no signature or model details on GitHub');
     assert.match(inlineBody(finding(1, 'minor', { confidence: 'low', verification: 'uncertain' })), /^\*\*Minor \(not verified\):\*\*/);
   });
 
+  it('caps long inline text at sentence and word boundaries', () => {
+    const problem = `The worker stalls. Retrying ${'the same request '.repeat(30)}keeps it busy.`;
+    const suggestion = `Stop accepting ${'oversized inputs '.repeat(30)}until space is available.`;
+    const [, paragraph] = inlineBody(finding(1, 'major', { problem, suggestion })).split('\n\n');
+    const [shownProblem, shownFix] = paragraph.split(' **Fix:** ');
+    assert.equal(shownProblem, 'The worker stalls.…');
+    assert.ok(shownFix.length <= 300);
+    assert.equal(shownFix, `Stop accepting ${'oversized inputs '.repeat(16)}oversized…`);
+  });
+
   it('counts findings in words', () => {
     assert.equal(countsLine([finding(1, 'blocker'), finding(2, 'blocker'), finding(3, 'major'), finding(4, 'major'), finding(5, 'nit')]), '2 blockers, 2 major, 1 nit');
     assert.equal(countsLine([]), '');
+  });
+
+  it('lists missed findings after the suggestions without counting them in the verdict', () => {
+    const normal = finding(1, 'minor', { status: 'summary' });
+    const body = summary({ findings: [normal, late], excluded: ['lock.json'], fromMerge: ['a.ts', 'b.ts'] }, { approve: true });
+    assert.match(body, /^\*\*Approved\.\*\* 1 small suggestion, nothing blocking\./);
+    assert.ok(body.indexOf('**Suggestions**') < body.indexOf(missed));
+    assert.ok(body.includes(missed));
+    assert.match(body, /Skipped 1 generated or lock file · Left out 2 files that come unchanged from merged commits/);
+
+    const saved = JSON.parse(JSON.stringify(input({ findings: [normal] })));
+    const old = summaryBody(saved, decide({ approve: true }));
+    assert.match(old, /\*\*Suggestions\*\*[\s\S]*<!-- ai-finding:1 -->/);
+    assert.doesNotMatch(old, /Missed earlier|Left out/);
   });
 
   it('opens with a one-line verdict that matches what is posted', () => {
@@ -60,13 +87,22 @@ describe('comment format', () => {
       large: true,
       excluded: ['package-lock.json'],
     }, { approve: true });
-    assert.match(body, /\*\*Suggestions\*\*\n\n- \*\*Minor:\*\* Title 1 \(`src\/a\.ts`\)\n {2}It breaks when empty\. Check for empty\.\n {2}<!-- ai-finding:1 -->/);
+    assert.match(body, /\*\*Suggestions\*\*\n\n- \*\*Minor:\*\* Title 1 \(`src\/a\.ts`\): Check for empty\.\n {2}<!-- ai-finding:1 -->/);
+    assert.doesNotMatch(body, /It breaks when empty/);
     assert.match(body, /\*\*Questions\*\*\n\n- Should it notify the merchant\?/);
     assert.match(body, /<!-- ai-review sha=a{40} job=7 -->\n\n<sub>Code, security and consistency review of `aaaaaaa` · Large change: only the highest risks were checked · Skipped 1 generated or lock file<\/sub>$/);
     assert.match(summary({ findings: [finding(1, 'major', { status: 'summary' })] }), /\*\*Needs fixing\*\*/);
     assert.match(summary({ profile: 'strict' }), /<sub>Strict code, security and consistency review of `aaaaaaa`<\/sub>$/);
     assert.doesNotMatch(body, EMOJI);
     assert.doesNotMatch(summary(), /Questions|Fixed since|Suggestions|Heads up|Not approving/);
+  });
+
+  it('keeps minor and missed findings to one visible line with a capped suggestion', () => {
+    const suggestion = `Check for empty. Then retry ${'the same request '.repeat(15)}after the timeout.`;
+    const body = summary({ findings: [finding(1, 'minor', { status: 'summary', suggestion }), { ...late, suggestion }] });
+    assert.ok(body.includes('- **Minor:** Title 1 (`src/a.ts:3`): Check for empty.…\n  <!-- ai-finding:1 -->'));
+    assert.ok(body.includes('- Title 7 (`src/a.ts:3`): Check for empty.…\n  <!-- ai-finding:7 -->'));
+    assert.doesNotMatch(body, /It breaks when empty/);
   });
 
   it('says other open PRs in plain words', () => {
@@ -118,7 +154,7 @@ describe('why it is not approving, for the author', () => {
 
   it('writes a re-check plainly', () => {
     const body = recheckBody({ headSha: 'a'.repeat(40), jobId: 3, summary: 'One finding is still there.', open: [{ finding: finding(1, 'blocker', { title: 'Crash', file: 'a.js' }), reason: 'still crashes on empty input' }], resolved: [{ finding: finding(2, 'nit', { title: 'Typo', file: 'b.js' }), reason: 'Fixed in the README.' }] }, decide({ requestChanges: true }));
-    assert.match(body, /^\*\*No new commits since my last review\.\*\* 1 finding is still open: 1 blocker\.\n\nOne finding is still there\.\n\n\*\*Still open\*\*\n\n- \*\*Blocker:\*\* Crash \(`a\.js:3`\)\n {2}Still crashes on empty input\.\n\n\*\*Resolved\*\*\n\n- Typo \(`b\.js`\): Fixed in the README\./);
+    assert.match(body, /^\*\*No new commits since my last review\.\*\* 1 finding is still open: 1 blocker\.\n\nOne finding is still there\.\n\n\*\*Still open\*\*\n\n- \*\*Blocker:\*\* Crash \(`a\.js:3`\)\n {2}Still crashes on empty input\.\n\n\*\*Resolved\*\*\n\n- Typo\n/);
     assert.match(body, /<!-- ai-review sha=a{40} job=3 recheck -->\n\n<sub>Re-check of `aaaaaaa`<\/sub>$/);
   });
 });
@@ -159,7 +195,7 @@ describe('a follow-up check of the fixes', () => {
 
   it('says what is fixed and what is still open, and lists the reasons', () => {
     const body = fix({ open: [{ finding: crash, reason: 'still crashes when the list is empty' }], resolved: [{ finding: typo, reason: 'Fixed.' }] }, { requestChanges: true, notes: ['1 blocker still open'] });
-    assert.match(body, /^\*\*Needs changes\.\*\* 1 of 2 findings from my last review is fixed; 1 is still open: 1 blocker\.\n\n\*\*Still open\*\*\n\n- \*\*Blocker:\*\* Crash on empty input \(`a\.js:3`\)\n {2}Still crashes when the list is empty\.\n\n\*\*Fixed\*\*\n\n- Typo in error \(`b\.js`\): Fixed\./);
+    assert.match(body, /^\*\*Needs changes\.\*\* 1 of 2 findings from my last review is fixed; 1 is still open: 1 blocker\.\n\n\*\*Still open\*\*\n\n- \*\*Blocker:\*\* Crash on empty input \(`a\.js:3`\)\n {2}Still crashes when the list is empty\.\n\n\*\*Fixed\*\*\n\n- Typo in error\n/);
     assert.doesNotMatch(body, /Not approving yet/, 'the open blocker is already listed');
     assert.match(body, /<!-- ai-review sha=a{40} job=9 -->\n\n<sub>Follow-up check of `aaaaaaa`: the changes since `bbbbbbb`<\/sub>$/);
     assert.doesNotMatch(body, EMOJI);
@@ -169,7 +205,24 @@ describe('a follow-up check of the fixes', () => {
     const fresh = [finding(3, 'major', { title: 'Leaks the handle' }), finding(4, 'blocker', { status: 'summary', line: null, title: 'Drops the lock' })];
     const body = fix({ findings: fresh, resolved: [{ finding: crash, reason: '' }] });
     assert.match(body, /^\*\*Needs changes\.\*\* The finding from my last review is fixed\. The new commits add 1 blocker, 1 major\. Details are in the comments on the code\./);
-    assert.match(body, /\*\*New in these commits\*\*\n\n- \*\*Blocker:\*\* Drops the lock \(`src\/a\.ts`\)\n {2}It breaks when empty\. Check for empty\.\n {2}<!-- ai-finding:4 -->/);
+    assert.match(body, /\*\*New in these commits\*\*\n\n- \*\*Blocker:\*\* Drops the lock \(`src\/a\.ts`\)\n {2}It breaks when empty\. \*\*Fix:\*\* Check for empty\.\n {2}<!-- ai-finding:4 -->/);
+  });
+
+  it('lists missed findings after new ones and renders old saved parts', () => {
+    const normal = finding(3, 'major', { status: 'summary' });
+    const body = fix({ findings: [normal, late], excluded: ['lock.json'], fromMerge: ['a.ts'] });
+    assert.match(body, /^\*\*Needs changes\.\*\* .*The new commits add 1 major\.\n/);
+    assert.ok(body.indexOf('**New in these commits**') < body.indexOf(missed));
+    assert.ok(body.includes(missed));
+    assert.match(body, /Skipped 1 generated or lock file · Left out 1 file that comes unchanged from merged commits/);
+    assert.match(fix({ findings: [late] }, { approve: true }), /^\*\*Approved\.\*\* Nothing from my last review was open\.\n/);
+
+    const saved = JSON.parse(JSON.stringify({
+      headSha: 'a'.repeat(40), sinceSha: 'b'.repeat(40), jobId: 9, summary: '', findings: [normal], open: [], resolved: [], excluded: [],
+    }));
+    const old = fixCheckBody(saved, decide());
+    assert.match(old, /\*\*New in these commits\*\*[\s\S]*<!-- ai-finding:3 -->/);
+    assert.doesNotMatch(old, /Missed earlier|Left out/);
   });
 
   it('approves when everything is fixed and nothing new is serious', () => {

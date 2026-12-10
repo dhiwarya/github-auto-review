@@ -155,6 +155,14 @@ export const RepoSchema = z.object({
       id: z.string().regex(/^[a-z0-9]{6,20}$/).default(newId),
       // Repositories whose markdown is the context, optionally one folder of each.
       sources: z.array(z.object({ repo: repoName, path: z.string().trim().max(200).default('') })).default([]),
+      // Files and folders reviewers search in the checkout when checking a decision.
+      decisions: z.array(z.object({
+        repo: repoName.refine((v) => !v.split('/').some((s) => s === '.' || s === '..'), 'Use owner/repo').nullable().default(null),
+        path: z.string().trim().min(1).max(200).refine(
+          (v) => !/^(?:\/|[a-z]:)|[\\\0]|\*\*/i.test(v) && !v.split('/').includes('..'),
+          'Use a relative path with / separators, without .. or **',
+        ),
+      })).max(20).default([]),
       // Anything else every reviewer of this repo should know, in your words.
       notes: z.string().trim().max(2000, 'Up to 2,000 characters').default(''),
     })

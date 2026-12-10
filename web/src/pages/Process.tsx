@@ -31,7 +31,7 @@ function Stage({ n, title, state, meta, children }: { n: number; title: string; 
 
 // ---- 1. Evidence
 
-const FILE_STATE: Record<EvidenceFile['state'], string> = { reviewed: 'in the prompt', too_long: 'too long: model told to read it', excluded: 'excluded (lock or generated)' };
+const FILE_STATE: Record<EvidenceFile['state'], string> = { reviewed: 'in the prompt', too_long: 'too long: model told to read it', excluded: 'excluded (lock or generated)', merged: 'from a merged commit' };
 
 function EvidenceBody({ evidence }: { evidence: Evidence }) {
   const [showFiles, setShowFiles] = useState(false);
@@ -154,6 +154,17 @@ function EvidenceBody({ evidence }: { evidence: Evidence }) {
               </ul>
             )}
             <div className="small muted">Looked up: {evidence.context.terms.slice(0, 24).join(', ')}</div>
+          </dd>
+        </>
+      )}
+
+      {!!evidence.decisions?.length && (
+        <>
+          <dt>Team decision records</dt>
+          <dd>
+            <ul className="plain-list">
+              {evidence.decisions.map((p) => <li key={p}><code>{p}</code></li>)}
+            </ul>
           </dd>
         </>
       )}

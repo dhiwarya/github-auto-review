@@ -16,6 +16,47 @@ import { SettingsStore } from '../src/settings.ts';
 import { setRepo } from './helpers.ts';
 
 describe('the review instructions', () => {
+  it('keeps findings and summaries short and leaves unchanged copies outside the PR scope', () => {
+    const main = mainInstructions('me', 5);
+    const consistency = consistencyInstructions('me');
+    const security = securityInstructions('me');
+    const fix = fixCheckInstructions('me');
+    const recheck = recheckInstructions('me');
+    for (const text of [main, consistency, security, fix, recheck, verifyInstructions()]) {
+      assert.match(text, /Content the PR copies unchanged from elsewhere in the repository or from the base branch .* a problem in it is outside the PR's job unless the PR makes it wrong\./);
+    }
+    for (const text of [main, consistency, security]) {
+      assert.match(text, /title: a short title, at most 10 words/);
+      assert.match(text, /problem: at most two short sentences: what goes wrong and under which inputs or conditions/);
+      assert.match(text, /suggestion: one sentence: the fix/);
+      assert.match(text, /summary: 1 or 2 sentences/);
+    }
+    for (const text of [fix, recheck]) {
+      assert.match(text, /reason: one sentence addressed to the author/);
+      assert.match(text, /summary: one sentence for the author/);
+    }
+    assert.match(fix, /problem in one sentence; suggestion in one sentence/);
+    for (const text of [main, consistency, security, fix, recheck]) assert.match(text, /Never restate findings in the summary/);
+  });
+
+  it('rate confidence from reading and name a specific test for the author when it matters', () => {
+    const all = [
+      mainInstructions('me', 5),
+      mainInstructions('me', 5, { requirements: true }),
+      consistencyInstructions('me'),
+      consistencyInstructions('me', { docsOnly: true }),
+      consistencyInstructions('me', { requirements: false }),
+      securityInstructions('me'),
+      fixCheckInstructions('me'),
+      recheckInstructions('me'),
+    ];
+    for (const text of all) {
+      assert.match(text, /You never run code, tests or builds, and nobody expects you to\. That alone is never a reason for medium or low, and never a reason in review_confidence\.reason\./);
+      assert.match(text, /add one sentence to the summary naming the exact test or command for the author to run/);
+    }
+    assert.match(verifyInstructions(), /uncertain: you can't tell without running the code or information you don't have\./);
+  });
+
   it('ask every pass to batch its reads, without reading less', () => {
     const all = [
       mainInstructions('me', 5),

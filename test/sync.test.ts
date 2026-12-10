@@ -83,7 +83,7 @@ describe('learning from your drafts', () => {
   it('tells kept from edited comments, including ones posted with the old wording', async () => {
     const comments = [
       { id: 1, body: inlineBody(kept) },
-      { id: 2, body: inlineBody(edited).replace('**Suggestion:** s', '**Suggestion:** s, and add a test') },
+      { id: 2, body: inlineBody(edited).replace('**Fix:** S.', '**Fix:** S, and add a test.') },
       { id: 3, body: `${legacyInlineBody(old)}\n<!-- ai-finding:${old.id} -->` },
     ];
     const { gh, sent } = fakeGitHub({ state: 'COMMENTED', body: '' }, comments, ['dh: on review']);

@@ -42,7 +42,7 @@ describe('Strict review', () => {
     fs.writeFileSync(path.join(dir, 'a.js'), 'const limit = 0;\nconst items = [];\n');
     const file = { filename: 'a.js', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-const limit = 1;\n+const limit = 0;' };
     ctx = {
-      pr: {} as never, me: 'me', prFiles: [file], reviewFiles: [file], excluded: [], issues: [], incremental: false,
+      pr: {} as never, me: 'me', prFiles: [file], reviewFiles: [file], excluded: [], fromMerge: [], issues: [], incremental: false,
       large: false, truncated: false, changedLines: 2, previous: [], prompt: 'Context and clipped diff', contextPrompt: 'PR context',
       evidence: { diff: { baseSha: job.base_sha, headSha: job.head_sha, sinceSha: null, prFiles: 1, files: [], changedLines: 2, diffChars: 50, maxDiffChars: 500000, large: false }, issues: [], prs: [], guidelines: [], history: [], previousFindings: 0, discussion: null, promptChars: 100 },
     };
