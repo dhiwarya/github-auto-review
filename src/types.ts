@@ -4,6 +4,7 @@ export type DashboardIdentity = { viewer: false } | { viewer: true; email: strin
 
 export type Provider = 'claude' | 'codex';
 export type ReviewMode = 'draft' | 'publish';
+export type ReviewProfile = 'standard' | 'strict' | 'deadline';
 // The kinds of review a job can run. Each is its own model run ("main" is the code review).
 export type ReviewType = 'code' | 'security' | 'consistency';
 export const REVIEW_TYPES: ReviewType[] = ['code', 'security', 'consistency'];
@@ -334,7 +335,7 @@ export interface RepoSummary {
   enabled: boolean;
   dryRun: boolean;
   mode: ReviewMode;
-  profile: 'standard' | 'strict';
+  profile: ReviewProfile;
   reviews: ReviewType[];
 }
 

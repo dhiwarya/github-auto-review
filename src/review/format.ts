@@ -1,6 +1,6 @@
 import { findingMarker } from '../github/publish.ts';
 import type { LinkedIssue } from '../github/prs.ts';
-import type { Finding, RelatedPr, ReviewMode, ReviewType, Severity, SpecStatus } from '../types.ts';
+import type { Finding, RelatedPr, ReviewMode, ReviewProfile, ReviewType, Severity, SpecStatus } from '../types.ts';
 
 // What the PR author reads: a one-line verdict, a short summary, then only the sections
 // that have something in them. Plain markdown, no emoji, no model details. Hidden markers
@@ -219,6 +219,8 @@ function footer(marker: string, parts: string[]): string[] {
   return [marker, '', `<sub>${parts.filter(Boolean).join(' · ')}</sub>`];
 }
 
+const DEADLINE_NOTE = 'Deadline profile: only blockers in the changed code were checked';
+
 function mergedFilesNote(files?: string[]): string {
   if (!files?.length) return '';
   return `Left out ${plural(files.length, 'file')} that ${files.length === 1 ? 'comes' : 'come'} unchanged from merged commits`;
@@ -237,7 +239,7 @@ export interface SummaryInput {
   repo: string;
   headSha: string;
   jobId: number;
-  profile: 'standard' | 'strict';
+  profile: ReviewProfile;
   summary: string; // one short summary for the whole review
   specStatus: SpecStatus;
   specNotes: string;
@@ -279,8 +281,10 @@ export function summaryBody(s: SummaryInput, d: Decision): string {
   out.push(...headsUp(s.related));
 
   const ran = andList(s.reviews.map((r) => r));
+  const profile = s.profile === 'deadline' ? 'Deadline' : s.profile === 'strict' ? `Strict ${ran}` : ran.replace(/^./, (c) => c.toUpperCase());
   const notes = [
-    `${s.profile === 'strict' ? `Strict ${ran}` : ran.replace(/^./, (c) => c.toUpperCase())} review of \`${s.headSha.slice(0, 7)}\``,
+    `${profile} review of \`${s.headSha.slice(0, 7)}\``,
+    s.profile === 'deadline' ? DEADLINE_NOTE : '',
     partial ? "Some parts weren't checked" : '',
     s.large ? 'Large change: only the highest risks were checked' : '',
     s.excluded.length ? `Skipped ${plural(s.excluded.length, 'generated or lock file')}` : '',
@@ -339,6 +343,7 @@ export interface FixCheckInput {
   sinceSha: string; // the commit the last review was of
   jobId: number;
   summary: string;
+  deadline?: boolean;
   findings: Finding[]; // new problems in the new commits (posted ones)
   open: { finding: Finding; reason: string }[]; // from earlier reviews, still open
   resolved: { finding: Finding; reason: string }[]; // from earlier reviews, fixed now
@@ -356,7 +361,7 @@ export function fixCheckBody(r: FixCheckInput, d: Decision): string {
   const all = [...stillOpen, ...fresh];
   // Open findings are listed below, so the reasons don't repeat them.
   const why = d.approve ? { reasons: [] } : authorReasons(d.notes, { findings: all, questions: [], doubts: [] });
-  const lead = all.some(serious)
+  const lead = all.some((f) => r.deadline ? f.severity === 'blocker' : serious(f))
     ? '**Needs changes.**'
     : d.approve && d.mode === 'publish'
       ? '**Approved.**'
@@ -402,6 +407,7 @@ export function fixCheckBody(r: FixCheckInput, d: Decision): string {
 
   out.push(...footer(`<!-- ai-review sha=${r.headSha} job=${r.jobId} -->`, [
     `Follow-up check of \`${r.headSha.slice(0, 7)}\`: the changes since \`${r.sinceSha.slice(0, 7)}\``,
+    r.deadline ? DEADLINE_NOTE : '',
     r.excluded.length ? `Skipped ${plural(r.excluded.length, 'generated or lock file')}` : '',
     mergedFilesNote(r.fromMerge),
   ]));

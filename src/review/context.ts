@@ -18,6 +18,7 @@ import {
 } from '../github/prs.ts';
 import { isOwnComment } from '../github/publish.ts';
 import type { Evidence, Finding } from '../types.ts';
+import { isDeadlineReview } from './policy.ts';
 import { contextSource, type ContextSnapshot, type ContextSource } from './sources.ts';
 
 export interface ReviewContext {
@@ -128,6 +129,7 @@ export async function buildContext(
 ): Promise<ReviewContext> {
   const { snapshot, recheckOnly = false } = options;
   const strict = cfg.profile === 'strict';
+  const deadline = isDeadlineReview(cfg);
   const saved = strict && snapshot?.version === 2 && snapshot.headSha === pr.headSha && snapshot.baseSha === pr.baseSha && !snapshot.gaps.length ? snapshot : null;
   // GitHub's file list stays the reference for where inline comments may go.
   const prFiles = await listPrFiles(gh, pr.repo, pr.number);
@@ -183,7 +185,7 @@ export async function buildContext(
   const changedLines = changedLineCount(included);
   const large = changedLines > cfg.limits.largePrLines;
 
-  const { issues, prs, gaps: contextGaps } = saved ?? await getLinkedRefs(gh, pr, 5, strict);
+  const { issues, prs, gaps: contextGaps } = deadline ? { issues: [], prs: [], gaps: [] } : saved ?? await getLinkedRefs(gh, pr, 5, strict);
   // Read from the base commit so the PR can't rewrite its own review rules.
   const guidelines: { path: string; text: string }[] = [];
   let discussion: PrComment[] = [];
@@ -229,7 +231,7 @@ export async function buildContext(
     );
   }
   const lastReviewedSha = options.lastReviewedSha;
-  if (!strict && lastReviewedSha && lastReviewedSha !== pr.headSha) {
+  if (!strict && !deadline && lastReviewedSha && lastReviewedSha !== pr.headSha) {
     parts.push(
       `This PR was reviewed before at ${lastReviewedSha.slice(0, 7)}. Raise new findings on lines changed since then. ` +
         "Something you missed earlier in code that hasn't changed since is shown to the author as not blocking, unless it's a security problem or a blocker, so report it only if it matters.",
@@ -246,7 +248,7 @@ export async function buildContext(
         (names ? `\n\nFiles left out: ${names}${more}.` : ''),
     );
   }
-  if (large && cfg.profile !== 'strict') {
+  if (large && !strict && !deadline) {
     parts.push(
       `This is a large change (${changedLines} changed lines). Report only blocker and major findings, at most 10, ` +
         'and say in the summary that the review focused on the highest risks.',
@@ -259,7 +261,7 @@ export async function buildContext(
     parts.push(fence('context-source-manifest', sources.map((s) => `${s.id}: ${s.text.length} chars, sha256 ${s.digest}, local document ${s.path}`).join('\n')));
   } else {
     parts.push(fence('pr-title-and-description', `Title: ${pr.title}\n\n${clip(pr.body || '(no description)', 8000)}`));
-    parts.push(issuesSection(issues));
+    if (!deadline) parts.push(issuesSection(issues));
   }
 
   if (!strict && guidelines.length) {
@@ -275,7 +277,8 @@ export async function buildContext(
     parts.push(
       '## Previously raised findings on this PR\n' +
         previous.map((f) => `- [id ${f.id}] ${f.severity} ${f.category} ${f.file}${f.line ? `:${f.line}` : ''}: ${f.title} (${fileNote(f, prFiles, fromMerge)})`).join('\n') +
-        '\nDon\'t raise these again. List any the current code fixes in resolved_previous_ids, and any outside this PR\'s job in scope.out_of_scope_previous_ids.',
+        (deadline ? "\nDon't repeat earlier blockers. " : "\nDon't raise these again. ") +
+        "List any the current code fixes in resolved_previous_ids, and any outside this PR's job in scope.out_of_scope_previous_ids.",
     );
   }
 

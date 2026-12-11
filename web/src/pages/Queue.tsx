@@ -108,7 +108,7 @@ function ReviewNow({ repos }: { repos: RepoSummary[] }) {
             {REVIEW_LABEL[r]}
           </label>
         ))}
-        {!picked && <span className="muted">{entry ? `${entry.profile === 'strict' ? 'Strict' : 'Standard'} review with ${repo}'s usual reviews` : "the repo's usual reviews"}, unless you change them</span>}
+        {!picked && <span className="muted">{entry?.profile === 'deadline' ? 'Deadline review' : entry ? `${entry.profile === 'strict' ? 'Strict' : 'Standard'} review with ${repo}'s usual reviews, unless you change them` : "the repo's usual reviews, unless you change them"}</span>}
       </div>
       {error && <div className="error small">{error}</div>}
     </form>

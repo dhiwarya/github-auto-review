@@ -123,6 +123,12 @@ Each started job stores its review profile, policy version and effective setting
 
 Incremental reviews require complete current-policy Strict coverage at their baseline. Baseline confidence is separate: a complete earlier review containing a major finding is still a valid coverage baseline, and the open finding is checked independently. Missing, older-policy or incomplete baselines automatically expand the job into one full review of the current PR. Strict rechecks refresh full code/context coverage and the PR discussion while reassessing earlier findings; they do not raise new findings on an unchanged commit. **Full PR review** remains available for a fresh review with current settings and budgets. If you already have a pending GitHub review, submit or discard it before another can be posted.
 
+### Deadline reviews
+
+Select **Deadline** under **Settings → Repositories → Reviews → Review profile** for a code repo under deadline pressure. A full review runs one combined code and security pass with the usual provider fallback. It reports only demonstrable blockers introduced by the PR's own changes. When double-checking is enabled, surviving blockers get a second look. The linked issue, docs and other PRs are skipped. Team decision records still go into the prompt. Docs-only repos keep their docs review.
+
+Confidence is shown on the dashboard. Open blockers from this review or an earlier review can prevent approval, and an open blocker on a re-check requests changes. The usual publishing and approval safeguards still apply. After new commits, the repo's follow-up setting chooses a fix check or a full Deadline pass. Both report only new blockers.
+
 ## Lifecycle
 
 ```
@@ -396,7 +402,7 @@ Settings come in two parts.
 | Auto-merge | Merge approved PRs | Off. When enabled, the defaults are squash, a 10-minute wait after approval, keeping the branch, and skipping PRs into `main` and `dev` |
 | Merge approved PRs (all PRs) | Merge every approved PR | Off. When enabled, the defaults are squash, a 5-minute wait after the latest approval, and skipping PRs into `main` and `dev` |
 | Questions | Watch for questions that @mention you | Off |
-| Reviews | Review profile | Standard; select Strict for independent review and required coverage |
+| Reviews | Review profile | Standard by default. Strict requires independent review and full coverage. Deadline checks code repos for blockers only. |
 | | After the author pushes new commits | Check the fixes (one run); a full review after a big change or a rebase |
 | | Code / Security / Consistency | All on |
 | | Docs only, no code | Off. When on, one review per PR that also checks the documents |

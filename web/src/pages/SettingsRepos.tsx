@@ -23,7 +23,7 @@ const isPattern = (repo: string) => /[*?]/.test(repo);
 // "Publish · Strict", as shown beside each repo in the list.
 function summary(r: RepoConfig): string {
   if (!r.enabled) return 'Off';
-  return [r.dryRun ? 'Dry run' : r.mode === 'draft' ? 'Draft' : 'Publish', r.profile === 'strict' ? 'Strict' : 'Standard'].join(' · ');
+  return [r.dryRun ? 'Dry run' : r.mode === 'draft' ? 'Draft' : 'Publish', r.profile === 'deadline' ? 'Deadline' : r.profile === 'strict' ? 'Strict' : 'Standard'].join(' · ');
 }
 
 type Watching = Overview['github']['watching'];
@@ -131,6 +131,8 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
   const err = (path: string) => errorFor(`repos.${i}.${path}`);
   const others = draft.repos.filter((r, n) => n !== i && r.repo.trim());
   const strict = repo.profile === 'strict';
+  const deadline = repo.profile === 'deadline';
+  const deadlineCode = deadline && !repo.docsOnly;
   const savedContext = saved.repos.find((r) => r.context.id === repo.context.id)?.context;
   const contextSaved = savedContext !== undefined && JSON.stringify(savedContext) === JSON.stringify(repo.context);
   const name = repo.repo.trim() || 'this repo';
@@ -242,7 +244,7 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
         {repo.approval.enabled && strict && (
           <p className="small muted">A Strict review approves only with high confidence, all required coverage and stages completed, and no open blockers or majors.</p>
         )}
-        {repo.approval.enabled && !strict && (
+        {repo.approval.enabled && !strict && !deadlineCode && (
           <Field
             label="With findings open, approve when confidence is at least"
             hint={`${
@@ -396,7 +398,9 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
           hint={
             strict
               ? 'Strict: both providers review, one independently of the other, and serious findings are verified. It needs complete coverage and high confidence before it approves, and uses many more model runs.'
-              : 'Standard: one provider reviews, with an optional double-check of serious findings.'
+              : deadline
+                ? "Deadline: one fast review that only flags blockers in the PR's own changes, in correctness and security. Nothing else is reported, confidence doesn't hold the approval, and the linked issue, docs and other PRs aren't checked. For repos under deadline pressure. Applies only to code repos."
+                : 'Standard: one provider reviews, with an optional double-check of serious findings.'
           }
         >
           <Segmented
@@ -406,6 +410,7 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
             options={[
               ['standard', 'Standard'],
               ['strict', 'Strict'],
+              ['deadline', 'Deadline'],
             ]}
           />
         </Field>
@@ -443,15 +448,21 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
             ? 'In the Strict profile, code, security and the linked issue are always reviewed, whatever is ticked here. Consistency adds the docs and other open PRs.'
             : repo.docsOnly
               ? 'Each PR here gets the one docs review; follow-ups after new commits still check the fixes in one run.'
-              : 'A PR is approved for you only when the code and security reviews both ran. Without the consistency review, confidence is medium at most.'}
+              : deadline
+                ? 'In the Deadline profile one combined review checks for blockers only, whatever is ticked here.'
+                : 'A PR is approved for you only when the code and security reviews both ran. Without the consistency review, confidence is medium at most.'}
         </div>
         {!strict && (
           <Field
             label="After the author pushes new commits"
             hint={
-              repo.followUp === 'fixes'
-                ? 'One run checks whether each earlier finding is fixed, and looks for blockers and majors in the new commits only. Usually a third of the cost of reviewing again. New commits over 400 changed lines, or over half the PR, or a rebase, get a full review of the whole PR instead.'
-                : 'The reviews ticked above all run again on the new commits, and say which earlier findings are fixed.'
+              deadlineCode
+                ? repo.followUp === 'fixes'
+                  ? 'One run checks the earlier findings and looks for blockers in the new commits. Large changes and rebases get a full Deadline review.'
+                  : 'One combined review checks the new commits for blockers and checks which earlier findings are fixed.'
+                : repo.followUp === 'fixes'
+                  ? 'One run checks whether each earlier finding is fixed, and looks for blockers and majors in the new commits only. Usually a third of the cost of reviewing again. New commits over 400 changed lines, or over half the PR, or a rebase, get a full review of the whole PR instead.'
+                  : 'The reviews ticked above all run again on the new commits, and say which earlier findings are fixed.'
             }
           >
             <Segmented

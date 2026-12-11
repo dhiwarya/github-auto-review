@@ -53,6 +53,12 @@ describe('SettingsStore', () => {
     assert.ok(setBranches(Array.from({ length: 10 }, (_, i) => `branch-${i}`)).ok);
   });
 
+  it('saves Deadline as a repo review profile', () => {
+    const cfg = new SettingsStore(db);
+    setRepo(cfg, 'owner/repo', { profile: 'deadline' });
+    assert.equal(new SettingsStore(db).forRepo('owner/repo').profile, 'deadline');
+  });
+
   it('saves team decision paths and only accepts relative paths with segment wildcards', () => {
     const cfg = new SettingsStore(db);
     const decisions = [

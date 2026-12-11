@@ -46,7 +46,7 @@ export const RepoSchema = z.object({
   // While true, reviews run but nothing is posted to GitHub and no labels change.
   dryRun: z.boolean().default(true),
   mode: mode.default('draft'),
-  profile: z.enum(['standard', 'strict']).default('standard'),
+  profile: z.enum(['standard', 'strict', 'deadline']).default('standard'),
   // The reviews every PR gets.
   reviews: z.object(reviewTypes).refine(atLeastOne, 'Turn on at least one review').prefault({}),
   // The repo holds documentation only, no code. Each PR gets one review that checks the docs

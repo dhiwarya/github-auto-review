@@ -30,6 +30,7 @@ export interface PlaceOptions {
   fromMerge?: Set<string>;
   maxNits: number;
   strict?: boolean;
+  deadline?: boolean;
   requirementText?: string;
 }
 
@@ -132,7 +133,9 @@ export function placeFindings(candidates: Candidate[], opts: PlaceOptions): Plac
   const addedText = addedTextOf(opts.prFiles);
 
   const placed: Placed[] = candidates.map((raw) => {
-    const c: Placed = { ...raw, file: normalizePath(raw.file, opts.checkoutDir), status: 'inline', drop_reason: null };
+    const exactPath = raw.file.trim();
+    const file = opts.deadline && prFileByName.has(exactPath) ? exactPath : normalizePath(raw.file, opts.checkoutDir);
+    const c: Placed = { ...raw, file, status: 'inline', drop_reason: null };
     // Secrets: allowed only when the PR itself adds them (then they are the finding). Either
     // way they are redacted before anything is stored, shown or posted.
     const fields = ['title', 'evidence', 'problem', 'suggestion'] as const;
@@ -148,11 +151,16 @@ export function placeFindings(candidates: Candidate[], opts: PlaceOptions): Plac
     if (secrets.some((secret) => !addedText.includes(secret))) {
       return drop('output contained a credential that is not in the PR (possible exfiltration attempt)');
     }
+    const prFile = prFileByName.get(c.file);
+    if (opts.deadline) {
+      if (c.severity !== 'blocker') return drop('deadline profile: only blockers');
+      if (!prFile || opts.fromMerge?.has(c.file)) return drop("deadline profile: not in the PR's own changes");
+      if (c.category === 'requirement' || c.category === 'docs' || c.category === 'test' || c.category === 'performance') return drop('deadline profile: only correctness and security');
+    }
     if (opts.fromMerge?.has(c.file)) return drop("the file comes unchanged from a merged commit, outside this PR's job");
     if (c.verification === 'refuted') return drop(`refuted by ${c.verified_by}: ${c.verify_reason ?? ''}`.trim());
     if (c.severity === 'nit' && c.confidence === 'low') return drop('low-confidence nit');
 
-    const prFile = prFileByName.get(c.file);
     const content = c.file ? readInside(opts.checkoutDir, c.file) : null;
     const requirementEvidence = c.category === 'requirement' && opts.strict && evidenceFound(c.evidence, opts.requirementText ?? '', null, true);
     if (!prFile && content === null) {

@@ -6,6 +6,10 @@ export const POLICY_VERSION = 2;
 // The repo's settings as they were when the review started.
 export interface ReviewPolicy { version: number; settings: RepoSettingsData }
 
+export function isDeadlineReview(settings?: Pick<RepoSettingsData, 'profile' | 'docsOnly'>): boolean {
+  return settings?.profile === 'deadline' && !settings.docsOnly;
+}
+
 export function readPolicy(job: Job): ReviewPolicy | null {
   try {
     const raw = JSON.parse(job.review_policy ?? 'null');

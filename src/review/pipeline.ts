@@ -19,11 +19,11 @@ import { PASS_OF, REVIEW_TYPES, reviewsOf, type Confidence, type Evidence, type 
 import { assess, atLeast, INJECTION_NOTE, openBlockers } from './confidence.ts';
 import { buildContext, decisionsSection, docsSection, fence, fileNote, openFindingsSection, recheckPrompt, refsEvidence, resolveDecisionPaths, verifyPrompt, type ReviewContext } from './context.ts';
 import { countsLine, distinctQuestions, inlineBody, renderReview, type Decision, type ReviewParts } from './format.ts';
-import { consistencyInstructions, fixCheckInstructions, mainInstructions, recheckInstructions, securityInstructions, verifyInstructions } from './prompts.ts';
+import { consistencyInstructions, deadlineInstructions, fixCheckInstructions, mainInstructions, recheckInstructions, securityInstructions, verifyInstructions } from './prompts.ts';
 import { relatedAlerts, relatedCandidates, relatedSection, type RelatedCandidate } from './related.ts';
 import { ConsistencyOut, consistencySchema, FixCheckOut, fixCheckSchema, RecheckOut, recheckSchema, ReviewOut, reviewSchema, VerifyOut, verifySchema } from './schema.ts';
 import { addedTextOf, lowerSeverity, minSeverity, placeFindings, scrubText, type Candidate, type Placed } from './validate.ts';
-import { POLICY_VERSION, hasStrictCoverage, readPolicy, readReport, strictApprovalBlocks } from './policy.ts';
+import { POLICY_VERSION, hasStrictCoverage, isDeadlineReview, readPolicy, readReport, strictApprovalBlocks } from './policy.ts';
 import { runStrictReview, StrictReviewWaiting, StrictReviewIncomplete } from './strict.ts';
 import { materializeSources } from './sources.ts';
 
@@ -94,6 +94,7 @@ export class ReviewPipeline {
     }
     const frozen = structuredClone(policy.settings);
     const strict = frozen.profile === 'strict';
+    const deadline = isDeadlineReview(frozen);
     if (strict) {
       frozen.limits.passTimeoutSec = frozen.strict.passTimeoutSec;
       frozen.limits.maxDiffChars = frozen.strict.maxDiffChars;
@@ -128,7 +129,7 @@ export class ReviewPipeline {
     try {
       checkout = await this.checkout(job, pr, signal, cfg);
 
-      this.step(job, 'Reading the PR, linked issues and guidelines', 18);
+      this.step(job, deadline ? 'Reading the PR and guidelines' : 'Reading the PR, linked issues and guidelines', 18);
       const knownFindings = this.previousFindings(job, false, true);
       const previous = strict ? knownFindings : knownFindings.filter((f) => !f.late);
       const lastReviewedSha = strict ? null : this.lastReviewedSha(job);
@@ -159,11 +160,11 @@ export class ReviewPipeline {
         this.db.saveContextSnapshot(job.id, ctx.sourceSnapshot);
         await materializeSources(ctx.sourceSnapshot, checkout.dir);
       }
-      await this.projectContext(job, ctx, cfg);
+      if (!deadline) await this.projectContext(job, ctx, cfg);
       // Strict always reviews code, security and requirements itself, with both providers.
       // Of the consistency review it adds what Strict doesn't cover: the docs and other open PRs.
       const chosen = reviewsOf(job);
-      const reviews: ReviewType[] = fixCheck ? [] : strict ? REVIEW_TYPES.filter((r) => r !== 'consistency' || (chosen.includes(r) && !ctx.recheckOnly)) : chosen;
+      const reviews: ReviewType[] = fixCheck ? [] : deadline ? ['code'] : strict ? REVIEW_TYPES.filter((r) => r !== 'consistency' || (chosen.includes(r) && !ctx.recheckOnly)) : chosen;
       const hasExternalDecisions = !strict && cfg.decisions.some((record) => record.repo);
       if (hasExternalDecisions) docs = await this.externalDocs(job, checkout.dir, cfg, reviews.includes('consistency'));
       if (!strict && cfg.decisions.length) {
@@ -183,7 +184,11 @@ export class ReviewPipeline {
 
       const task = { cwd: checkout.dir, workDir, timeoutMs: cfg.limits.passTimeoutSec * 1000, signal };
       const fromMerge = new Set(ctx.fromMerge);
-      const placeOpts = { checkoutDir: checkout.dir, prFiles: ctx.prFiles, previous: knownFindings, fromMerge, maxNits: cfg.limits.maxNits, strict, requirementText: ctx.issues.map((i) => `${i.title}\n${i.body}\n${i.comments.map((c) => c.body).join('\n')}`).join('\n') };
+      const placeOpts = {
+        checkoutDir: checkout.dir, prFiles: ctx.prFiles, fromMerge, maxNits: cfg.limits.maxNits, strict, deadline,
+        previous: deadline ? knownFindings.filter((f) => f.severity === 'blocker') : knownFindings,
+        requirementText: ctx.issues.map((i) => `${i.title}\n${i.body}\n${i.comments.map((c) => c.body).join('\n')}`).join('\n'),
+      };
 
       // The consistency review also gets the docs and the other open PRs touching the same files.
       let related: RelatedCandidate[] = [];
@@ -212,12 +217,12 @@ export class ReviewPipeline {
       }
 
       const brief: Record<ReviewType, { instructions: string; prompt: string; schema: object }> = {
-        code: { instructions: mainInstructions(ctx.me, cfg.limits.maxNits), prompt: ctx.prompt, schema: reviewSchema },
+        code: { instructions: deadline ? deadlineInstructions(ctx.me) : mainInstructions(ctx.me, cfg.limits.maxNits), prompt: ctx.prompt, schema: reviewSchema },
         // The project's design notes are for judging behavior and docs; a security review reads the code.
         security: { instructions: securityInstructions(ctx.me), prompt: ctx.withoutProjectContext ?? ctx.prompt, schema: reviewSchema },
         consistency: { instructions: consistencyInstructions(ctx.me, { requirements: !strict, docsOnly: cfg.docsOnly && !strict }), prompt: consistencyPrompt, schema: consistencySchema },
       };
-      this.step(job, fixCheck ? `Checking ${previous.length} earlier finding(s) against the new commits` : strict ? `Strict review: code, security and an independent review${reviews.includes('consistency') ? ', then docs and other PRs' : ''}` : `Reviewing: ${reviews.join(', ')}`, 25);
+      this.step(job, fixCheck ? `Checking ${previous.length} earlier finding(s) against the new commits` : deadline ? 'Deadline review: checking code and security for blockers' : strict ? `Strict review: code, security and an independent review${reviews.includes('consistency') ? ', then docs and other PRs' : ''}` : `Reviewing: ${reviews.join(', ')}`, 25);
       const strictResult = strict ? await runStrictReview({ job, ctx, cfg, db: this.db, router: this.router, task, placeOpts }) : null;
       // In Strict the engine above did code and security; only the consistency extras are left.
       const separate = strict ? reviews.filter((r) => r === 'consistency') : reviews;
@@ -241,8 +246,8 @@ export class ReviewPipeline {
       const strictOut = strictResult ? parseReview(strictResult.mainOut, 'strict') : null;
       const outs: ReviewOut[] = [...(strictOut ? [strictOut] : []), ...(fix ? [fix.out] : []), ...ran.map((r) => r.out)];
       const picks = ConsistencyOut.safeParse(ran.find((r) => r.type === 'consistency')?.res.output);
-      // A fix check doesn't re-read the linked issue: the last review's verdict on it stands.
-      const lastDone = fix ? this.db.jobsForPr(job.repo, job.pr_number).find((j) => j.id !== job.id && j.state === 'done' && j.head_sha === job.since_sha) : undefined;
+      // A Standard fix check carries forward the last review's verdict on the linked issue.
+      const lastDone = fix && !deadline ? this.db.jobsForPr(job.repo, job.pr_number).find((j) => j.id !== job.id && j.state === 'done' && j.head_sha === job.since_sha) : undefined;
       const spec = strictOut?.spec_alignment ?? ran.find((r) => r.type === 'consistency')?.out.spec_alignment ?? { status: lastDone?.spec_status ?? 'not_checked', notes: '' };
       const ranLine = ran.map((r) => `${r.type} review (${r.res.provider} ${r.res.model ?? '(default model)'}): ${r.out.findings.length} finding(s)`).join('. ');
       this.db.event(
@@ -256,8 +261,8 @@ export class ReviewPipeline {
 
       let candidates: Candidate[] = [...(strictResult?.candidates ?? []), ...(fix ? fix.out.findings.map((f) => ({ ...toCandidate(f, 'code', fix.provider, fix.model), category: f.category, pass: 'fixcheck' as const })) : []), ...ran.flatMap((r) => r.out.findings.map((f) => toCandidate(f, r.type, r.res.provider, r.res.model)))];
 
-      if (!strict && cfg.models.doubleCheck && candidates.some((c) => c.severity === 'blocker' || c.severity === 'major')) {
-        this.step(job, 'Double-checking blockers and majors', 72);
+      if (!strict && cfg.models.doubleCheck && candidates.some((c) => c.severity === 'blocker' || (!deadline && c.severity === 'major'))) {
+        this.step(job, deadline ? 'Double-checking blockers' : 'Double-checking blockers and majors', 72);
         candidates = await this.verify(job, ctx, candidates, placeOpts, task, cfg);
       }
 
@@ -338,8 +343,8 @@ export class ReviewPipeline {
       const written = [...(strictOut ? [{ type: 'strict', text: clean(strictOut.summary) }] : []), ...(fix ? [{ type: 'fixcheck', text: clean(fix.out.summary) }] : []), ...ran.map((r) => ({ type: r.type as string, text: clean(r.out.summary) }))];
       const lead = ['strict', 'fixcheck', 'code', 'consistency', 'security'].map((t) => written.find((w) => w.type === t && w.text.trim())).find(Boolean);
       for (const w of written) if (w !== lead && w.text.trim()) this.db.event(job.id, `${w.type[0].toUpperCase()}${w.type.slice(1)} review: ${w.text}`);
-      const allQuestions = outs.flatMap((o) => o.questions_for_author);
-      const questions = distinctQuestions(allQuestions.map(clean), strict ? Infinity : 4);
+      const allQuestions = outs.flatMap((o) => o.questions_for_author).map(clean);
+      const questions = deadline ? [] : distinctQuestions(allQuestions, strict ? Infinity : 4);
       const passes = outs.map((o) => ({ level: o.review_confidence.level, reason: clean(o.review_confidence.reason) }));
       const specNotes = clean(spec.notes);
       // Alerts about other open PRs: shown to the reader, with no say in confidence or approval.
@@ -355,6 +360,7 @@ export class ReviewPipeline {
       const parts: ReviewParts = fix
         ? {
             kind: 'fixcheck', headSha: job.head_sha, sinceSha: job.since_sha!, jobId: job.id, summary: lead?.text ?? '', findings: posted,
+            deadline,
             open: stillOpen.map(reasonOf), resolved: resolved.map(reasonOf), outOfScope: outside.map(reasonOf), accepted: accepted.map(reasonOf), excluded: ctx.excluded, fromMerge: ctx.fromMerge,
           }
         : ctx.recheckOnly
@@ -369,7 +375,7 @@ export class ReviewPipeline {
             repo: job.repo,
             headSha: job.head_sha,
             jobId: job.id,
-            profile: strict ? 'strict' : 'standard',
+            profile: deadline ? 'deadline' : strict ? 'strict' : 'standard',
             summary: lead?.text ?? '',
             specStatus: spec.status,
             specNotes,
@@ -390,11 +396,11 @@ export class ReviewPipeline {
       this.db.setKv(partsKey(job.id), JSON.stringify(parts));
       const assessment = assess({
         findings: posted,
-        openEarlier: stillOpen,
+        openEarlier: deadline ? stillOpen.filter((f) => f.severity === 'blocker') : stillOpen,
         // Strict assesses the linked issue itself, so nothing that affects confidence is skipped.
         // A fix check covers only the new commits; the whole PR had its full review before.
         // A docs-only repo has no code to review, so only the one review it gets counts.
-        notRun: strict || fix ? [] : REVIEW_TYPES.filter((r) => !reviews.includes(r) && !(cfg.docsOnly && r !== 'consistency')),
+        notRun: strict || deadline || fix ? [] : REVIEW_TYPES.filter((r) => !reviews.includes(r) && !(cfg.docsOnly && r !== 'consistency')),
         specStatus: spec.status,
         questions: questions.length,
         large: !strict && ctx.large,
@@ -559,7 +565,7 @@ export class ReviewPipeline {
       scope: { ...parsed.data.scope, out_of_scope_previous_ids: verdicts.filter((v) => v.status === 'out_of_scope').map((v) => v.id) },
       spec_alignment: { status: 'not_checked', notes: '' },
       // Only serious problems are raised in a follow-up; anything smaller waits for a full review.
-      findings: parsed.data.findings.filter((f) => f.severity === 'blocker' || f.severity === 'major'),
+      findings: isDeadlineReview(cfg) ? parsed.data.findings : parsed.data.findings.filter((f) => f.severity === 'blocker' || f.severity === 'major'),
       questions_for_author: [],
       resolved_previous_ids: verdicts.filter((v) => v.status === 'resolved').map((v) => v.id),
       review_confidence: parsed.data.review_confidence,
@@ -671,7 +677,7 @@ export class ReviewPipeline {
     const assessment = pass
       ? assess({
           findings: [],
-          openEarlier: stillOpen,
+          openEarlier: isDeadlineReview(cfg) ? stillOpen.filter((f) => f.severity === 'blocker') : stillOpen,
           notRun: [],
           specStatus: last?.spec_status ?? 'not_checked',
           questions: 0,
@@ -695,12 +701,12 @@ export class ReviewPipeline {
     await this.publish(job, []);
   }
 
-  // What stops a re-check from approving: any finding from earlier reviews still open. With a
-  // blocker or major among them it requests changes; otherwise it comments. null when nothing
-  // is open, or for a normal review.
+  // Earlier findings can hold a re-check, with blockers and majors requesting changes.
+  // Deadline counts only blockers here.
   private recheckHold(job: Job): { note: string; requestChanges: boolean } | null {
     if (job.kind !== 'recheck') return null;
-    const open = this.previousFindings(job, true);
+    const deadline = isDeadlineReview(readPolicy(job)?.settings);
+    const open = this.previousFindings(job, true).filter((f) => !deadline || f.severity === 'blocker');
     if (!open.length) return null;
     return {
       note: `${countsLine(open)} still open from earlier reviews`,
@@ -831,9 +837,12 @@ export class ReviewPipeline {
   // Why this review shouldn't approve the PR, or null when it should. Checked again right
   // before posting, against the PR as it is then.
   private async whyNotApprove(job: Job, pr: PrInfo, posted: Finding[]): Promise<string[]> {
-    const { enabled, minConfidence } = this.cfg.forRepo(job.repo).approval;
-    const frozen = readPolicy(job)?.settings.approval;
-    const strict = this.cfg.forRepo(job.repo).profile === 'strict' || readPolicy(job)?.settings.profile === 'strict';
+    const current = this.cfg.forRepo(job.repo);
+    const { enabled, minConfidence } = current.approval;
+    const policy = readPolicy(job)?.settings;
+    const frozen = policy?.approval;
+    const deadline = isDeadlineReview(policy);
+    const strict = current.profile === 'strict' || policy?.profile === 'strict';
     const reasons: string[] = [];
     if (!enabled || frozen?.enabled === false) reasons.push('Approving is turned off for this repo in Settings');
     const parts = this.parts(job);
@@ -844,11 +853,13 @@ export class ReviewPipeline {
     // Nothing open, in this review or an earlier one: confidence doesn't hold it back. It still
     // does when there is something open, and a PR that tried to get a credential out of the
     // reviewer is never approved.
-    const open = findings.filter((f) => f.status !== 'dropped' && (strict || !f.late)).length;
     if (job.confidence_notes?.includes(INJECTION_NOTE)) reasons.push(INJECTION_NOTE);
-    if (!job.confidence) reasons.push('This review has no confidence level (it was made before approvals existed)');
-    else if ((open || strict) && (!atLeast(job.confidence, minConfidence) || (frozen && !atLeast(job.confidence, frozen.minConfidence)))) reasons.push(`Confidence is ${job.confidence}; approving needs ${minConfidence === 'high' || frozen?.minConfidence === 'high' ? 'high' : 'medium'}`);
-    reasons.push(...strictApprovalBlocks(job, findings, this.cfg.forRepo(job.repo).profile === 'strict'));
+    if (!deadline) {
+      const open = findings.filter((f) => f.status !== 'dropped' && (strict || !f.late)).length;
+      if (!job.confidence) reasons.push('This review has no confidence level (it was made before approvals existed)');
+      else if ((open || strict) && (!atLeast(job.confidence, minConfidence) || (frozen && !atLeast(job.confidence, frozen.minConfidence)))) reasons.push(`Confidence is ${job.confidence}; approving needs ${minConfidence === 'high' || frozen?.minConfidence === 'high' ? 'high' : 'medium'}`);
+      reasons.push(...strictApprovalBlocks(job, findings, current.profile === 'strict'));
+    }
     if (pr.draft) reasons.push('The PR is still a draft');
     if (pr.author.toLowerCase() === this.gh.me.toLowerCase()) reasons.push("GitHub doesn't let you approve your own PR");
     if (pr.headSha !== job.head_sha) reasons.push('The PR has new commits since this review');
@@ -861,7 +872,8 @@ export class ReviewPipeline {
   private async decision(job: Job, pr: PrInfo, findings: Finding[]) {
     const hold = this.recheckHold(job);
     const reasons = await this.whyNotApprove(job, pr, findings);
-    const strict = this.cfg.forRepo(job.repo).profile === 'strict' || readPolicy(job)?.settings.profile === 'strict';
+    const policy = readPolicy(job)?.settings;
+    const strict = !isDeadlineReview(policy) && (this.cfg.forRepo(job.repo).profile === 'strict' || policy?.profile === 'strict');
     const notes = [...new Set(strict ? [...(hold ? [hold.note] : []), ...reasons] : hold ? [hold.note] : reasons)];
     return { approveNote: notes.join('; ') || null, notes, requestChanges: hold?.requestChanges === true };
   }

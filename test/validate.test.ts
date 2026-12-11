@@ -70,6 +70,26 @@ describe('parsePatch', () => {
 });
 
 describe('placeFindings', () => {
+  it('keeps only blockers on the PR’s own changed files for Deadline', () => {
+    const merged = { ...prFiles[0], filename: 'src/merged.ts' };
+    const placed = placeFindings([
+      candidate({ severity: 'major' }),
+      candidate({ severity: 'minor' }),
+      candidate({ severity: 'nit', confidence: 'low' }),
+      candidate({ file: 'src/unchanged.ts' }),
+      candidate({ file: merged.filename }),
+      candidate({}),
+    ], { ...opts, deadline: true, prFiles: [...prFiles, merged], fromMerge: new Set([merged.filename]) });
+    assert.deepEqual(placed.map((f) => [f.status, f.drop_reason]), [
+      ['dropped', 'deadline profile: only blockers'],
+      ['dropped', 'deadline profile: only blockers'],
+      ['dropped', 'deadline profile: only blockers'],
+      ['dropped', "deadline profile: not in the PR's own changes"],
+      ['dropped', "deadline profile: not in the PR's own changes"],
+      ['inline', null],
+    ]);
+  });
+
   it('drops a finding on a file unchanged from a merged commit', () => {
     const [f] = placeFindings([candidate({})], { ...opts, fromMerge: new Set(['src/user.ts']) });
     assert.equal(f.status, 'dropped');
