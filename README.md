@@ -207,7 +207,7 @@ A published review **approves the PR** when nothing is open, in this review or a
 
 ### Auto-merge
 
-The owner can pause both mergers and their automatic branch updates from the **Auto-merge** page. The pause survives restarts until the owner selects **Continue auto-merge**, and reviews and merge-first checks keep running throughout.
+The owner can pause both mergers, including automatic branch updates and merger conversation resolution, from the **Auto-merge** page. The pause survives restarts until the owner selects **Continue auto-merge**, and reviews and merge-first checks keep running throughout.
 
 Off by default, and set per repo. When it's on, the app merges a PR once all of these hold:
 
@@ -217,6 +217,8 @@ Off by default, and set per repo. When it's on, the app merges a PR once all of 
 - The wait after the approval is over (10 minutes by default), and you haven't held the PR.
 
 Turn on **Merge even if checks fail** for the repo to merge while optional checks fail or are still running. The option is off by default, and required checks still block the merge.
+
+**Resolve open conversations so it can merge** (`merge.resolveThreads`) is on by default. When the PR is otherwise ready and GitHub reports that the merge is blocked, the merger tries once per head commit to resolve every open review conversation, including other reviewers' threads. It merges on a later check once GitHub allows it.
 
 PRs into excluded base branches are never auto-merged. The default list is `main` and `dev`. The list accepts branch names and patterns such as `release/*`. An empty list allows auto-merge into any base branch.
 
@@ -235,7 +237,9 @@ A second merger is available per repo under **Merge approved PRs (all PRs)** and
 
 Turn on this merger's **Merge even if checks fail** option (off by default) to merge while optional checks fail or are still running. Required checks still block the merge.
 
-By default, if the branch is behind its base, it updates the branch first (GitHub's "Update branch"), then merges on a later check once the merge conditions are met. It never comments, reviews, labels, requests reviewers or deletes branches: its only GitHub writes are the branch update and the merge. Drafts, PRs into excluded base branches (`main` and `dev` by default; an empty list allows any) and dry runs are skipped. It reads at most five PRs per check, and approved PRs waiting on checks every two minutes. A refused update or merge shows on the Auto-merge page and is retried after 30 minutes, or sooner when the PR changes.
+This merger has its own **Resolve open conversations so it can merge** setting (`mergeAll.resolveThreads`), also on by default. Once its approval, quiet period and wait rules are met, it can resolve every open conversation on a blocked PR once per head commit and merge on a later check when GitHub allows it.
+
+By default, if the branch is behind its base, it updates the branch first (GitHub's "Update branch"), then merges on a later check once the merge conditions are met. Its GitHub writes are limited to branch updates, conversation resolution, and merges. Drafts, PRs into excluded base branches (`main` and `dev` by default; an empty list allows any) and dry runs are skipped. It reads at most five PRs per check, and approved PRs waiting on checks every two minutes. A refused update or merge shows on the Auto-merge page and is retried after 30 minutes, or sooner when the PR changes.
 
 Add branch names or patterns such as `dev` or `unit/*` to **Never update branches for PRs into or from** to skip automatic updates when either branch matches. The PR merges without an update when GitHub allows it and otherwise waits for its author.
 
@@ -257,7 +261,7 @@ A PR leaves the queue when it merges or closes, when the teammate who added it o
 - **Nothing posted can carry a credential.** Every finding, summary, question and note is checked for secret formats (GitHub, Anthropic, OpenAI, AWS, Slack, private keys, JWTs). A secret the PR doesn't add itself is redacted and lowers the confidence to low. Right before posting, the whole review is also checked against the app's own credentials, word for word: the GitHub token, the Claude token and the Codex and Claude login files. A match stops the post and fails the review.
 - **Throwaway checkouts.** Each review gets its own worktree of the PR head in a temp folder, made from the local repo copy, with symlinks disabled. It's deleted afterwards. Your GitHub token is passed to git through the environment and never written into the local copy.
 - **Approves only under strict rules, and requests changes only from a re-check.** Draft mode posts a pending review. Publish mode approves when the rules in [Confidence and approval](#confidence-and-approval) allow it, requests changes when a [re-check](#reviewing-again) finds a blocker or major still open, and posts a comment review otherwise. Text in a PR can't raise the confidence: the hard rules are checked by the app, not the model.
-- **Merges only when you turn it on.** [Auto-merge](#auto-merge) is off for every repo until you switch it on, merges only the commit you approved, and waits for GitHub's own checks and branch rules. [Merging every approved PR](#merging-every-approved-pr) is a separate switch, also off, and never writes anything on a PR except a branch update and the merge.
+- **Merges only when you turn it on.** [Auto-merge](#auto-merge) is off for every repo until you switch it on, merges only the commit you approved, and waits for GitHub's own checks and branch rules. [Merging every approved PR](#merging-every-approved-pr) is a separate switch, also off, and can update branches, resolve review conversations, and merge.
 - **Admin dashboard.** It is exposed on `127.0.0.1` by default, rejects foreign `Host` headers (DNS rebinding), and requires a custom header on every write (CSRF).
 - **Subscription terms.** It drives the official `claude` and `codex` CLIs with your own logins, for your own review queue. Teammates can follow that queue through the [view-only dashboard](#share-a-view-only-dashboard).
 - **Company code.** These reviews send your repos' code to your personal Claude and ChatGPT accounts. Check that your employer allows it, and turn off model training in both accounts.
@@ -400,7 +404,9 @@ Settings come in two parts.
 | | Approve PRs that have no blockers | On: always with no findings open; with findings, when confidence is at least high |
 | | Resolve your comment threads once approved | On. Resolves your threads after you approve the latest commit |
 | Auto-merge | Merge approved PRs | Off. When enabled, the defaults are squash, a 10-minute wait after approval, keeping the branch, and skipping PRs into `main` and `dev` |
+| | Resolve open conversations so it can merge | On. Resolves open review conversations when an otherwise ready PR is blocked |
 | Merge approved PRs (all PRs) | Merge every approved PR | Off. When enabled, the defaults are squash, a 5-minute wait after the latest approval, and skipping PRs into `main` and `dev` |
+| | Resolve open conversations so it can merge | On. Resolves open review conversations when an otherwise ready PR is blocked |
 | Questions | Watch for questions that @mention you | Off |
 | Reviews | Review profile | Standard by default. Strict requires independent review and full coverage. Deadline checks code repos for blockers only. |
 | | After the author pushes new commits | Check the fixes (one run); a full review after a big change or a rebase |

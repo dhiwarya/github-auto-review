@@ -11,7 +11,7 @@ import picomatch from 'picomatch';
 import { bus } from '../bus.ts';
 import { nowIso, type Db } from '../db.ts';
 import { errorText, httpStatus, rateLimited, splitRepo, type GitHub } from '../github/client.ts';
-import { listReviewThreads, resolveReviewThread } from '../github/prs.ts';
+import { countUnresolvedReviewThreads, listReviewThreads, resolveOpenReviewThreads, resolveReviewThread } from '../github/prs.ts';
 import type { OpenPr } from '../github/watch.ts';
 import type { RepoSettings, SettingsStore } from '../settings.ts';
 import { ACTIVE_STATES, AUTO_MERGE_PAUSED_NOTE, type Job, type MergeStatus, type MyReview, type PrRow } from '../types.ts';
@@ -39,6 +39,7 @@ export interface PrRecord {
   changes_by: string; // JSON string[]: others whose standing review requests changes
   approved_by: string; // JSON string[]: others whose standing review approves
   mergeable_state: string | null;
+  unresolved_threads: number | null;
   gh_updated_at: string | null;
   checked_at: string;
   merged_at: string | null;
@@ -48,13 +49,14 @@ export interface PrRecord {
   merge_failed_sha: string | null;
   merge_failed_at: string | null;
   threads_resolved_sha: string | null;
+  threads_cleared_sha: string | null;
 }
 
-type FetchedPr = Omit<PrRecord, 'hold' | 'merge_note' | 'merge_failed_sha' | 'merge_failed_at' | 'threads_resolved_sha'>;
+type FetchedPr = Omit<PrRecord, 'hold' | 'merge_note' | 'merge_failed_sha' | 'merge_failed_at' | 'threads_resolved_sha' | 'threads_cleared_sha'>;
 
 // PRs reviewed in this many days are kept up to date.
 const TRACK_DAYS = 90;
-// GitHub requests are spent on at most this many PRs per check (two requests each).
+// At most this many tracked PRs are refreshed per check.
 const MAX_REFRESH = 5;
 const WAITING_EVERY_MS = 60_000;
 // PRs in a repo that is no longer watched: looked up this often while open.
@@ -78,6 +80,7 @@ export interface MergePlan {
   at: string | null;
   // Merge now.
   go: boolean;
+  action?: 'resolve';
 }
 
 export function branchExcluded(base: string, patterns: string[]): boolean {
@@ -91,7 +94,7 @@ export function mergePlan(
   s: Pick<RepoSettings, 'enabled' | 'dryRun' | 'merge'>,
   me: string,
   now = Date.now(),
-  { paused = false, queue = [] }: { paused?: boolean; queue?: readonly MergeQueueEntry[] } = {},
+  { paused = false, reviewing = false, queue = [] }: { paused?: boolean; reviewing?: boolean; queue?: readonly MergeQueueEntry[] } = {},
 ): MergePlan {
   const plan = (status: MergeStatus, note: string, at: string | null = null, go = false): MergePlan => ({ status, note, at, go });
   if (r.state === 'merged') {
@@ -113,11 +116,17 @@ export function mergePlan(
   if (r.draft) return plan('blocked', 'The PR is a draft');
   const changes = list(r.changes_by).filter((l) => l.toLowerCase() !== me.toLowerCase());
   if (changes.length) return plan('blocked', `${people(changes)} requested changes`);
+  const unresolvedThreads = r.unresolved_threads ?? 0;
   switch (r.mergeable_state) {
     case 'dirty': return plan('blocked', 'Has merge conflicts');
     case 'behind': return plan('blocked', 'Branch is behind the base branch');
     case 'draft': return plan('blocked', 'The PR is a draft');
-    case 'blocked': return plan('waiting', 'Waiting for required checks or reviews');
+    case 'blocked':
+      if (!s.merge.resolveThreads || unresolvedThreads <= 0 || r.threads_cleared_sha === r.head_sha) {
+        return plan('waiting', 'Waiting for required checks or reviews');
+      }
+      if (reviewing) return plan('waiting', 'Auto Reviewer is reviewing it');
+      break;
     case 'unstable':
       if (!s.merge.ignoreFailingChecks) return plan('waiting', 'Some checks are failing or still running');
       break;
@@ -131,13 +140,20 @@ export function mergePlan(
   }
   const due = Date.parse(r.my_review_at ?? '') + s.merge.delayMin * 60_000;
   if (Number.isFinite(due) && now < due) return plan('waiting', 'Merges after the wait', new Date(due).toISOString());
+  if (r.mergeable_state === 'blocked') {
+    return { ...plan('waiting', `Resolving ${unresolvedThreads} open conversation${unresolvedThreads === 1 ? '' : 's'}`), action: 'resolve' };
+  }
   return plan('waiting', 'Merging', null, true);
 }
 
 // The PR and its reviews as GitHub has them now.
 export async function fetchPr(gh: GitHub, repo: string, number: number): Promise<FetchedPr> {
   const { data: p } = await gh.octokit.rest.pulls.get({ ...splitRepo(repo), pull_number: number });
-  const reviews = await gh.octokit.paginate(gh.octokit.rest.pulls.listReviews, { ...splitRepo(repo), pull_number: number, per_page: 100 });
+  const state = p.merged ? 'merged' : p.state === 'closed' ? 'closed' : 'open';
+  const [reviews, unresolvedThreads] = await Promise.all([
+    gh.octokit.paginate(gh.octokit.rest.pulls.listReviews, { ...splitRepo(repo), pull_number: number, per_page: 100 }),
+    state === 'open' && p.mergeable_state === 'blocked' ? countUnresolvedReviewThreads(gh, repo, number) : null,
+  ]);
   const me = gh.me.toLowerCase();
   let mine: { state: 'APPROVED' | 'CHANGES_REQUESTED'; sha: string | null; at: string | null } | null = null;
   let commented = false;
@@ -163,7 +179,7 @@ export async function fetchPr(gh: GitHub, repo: string, number: number): Promise
     title: p.title,
     url: p.html_url,
     author: p.user?.login ?? 'unknown',
-    state: p.merged ? 'merged' : p.state === 'closed' ? 'closed' : 'open',
+    state,
     draft: p.draft ? 1 : 0,
     head_sha: p.head.sha,
     head_ref: p.head.ref,
@@ -176,6 +192,7 @@ export async function fetchPr(gh: GitHub, repo: string, number: number): Promise
     changes_by: by('CHANGES_REQUESTED'),
     approved_by: by('APPROVED'),
     mergeable_state: p.mergeable_state ?? null,
+    unresolved_threads: unresolvedThreads,
     gh_updated_at: p.updated_at,
     checked_at: nowIso(),
     merged_at: p.merged_at ?? null,
@@ -259,9 +276,10 @@ export class PrTracker {
       }
     }
 
-    // Merge what's ready, including PRs whose wait just ended.
+    // Act on what's ready, including PRs whose wait just ended.
     for (const row of this.db.all<PrRecord>(`SELECT * FROM pull_requests WHERE state = 'open'`)) {
-      if (!this.plan(row).go || !open.has(row.repo.toLowerCase())) continue;
+      const plan = this.plan(row);
+      if ((!plan.go && plan.action !== 'resolve') || !open.has(row.repo.toLowerCase())) continue;
       await this.merge(row);
       changed = true;
     }
@@ -313,6 +331,9 @@ export class PrTracker {
     const now = Date.now();
     return mergePlan(row, this.cfg.forRepo(row.repo), this.gh.me, now, {
       paused: !!this.mergePause.paused(),
+      reviewing: row.mergeable_state === 'blocked' && !!this.db.get(
+        `SELECT 1 FROM jobs WHERE repo = ? COLLATE NOCASE AND pr_number = ? AND state IN ('queued', 'running') LIMIT 1`, row.repo, row.number,
+      ),
       queue: this.mergeFirst?.active(row.repo, row.base_ref, new Date(now).toISOString()),
     });
   }
@@ -355,12 +376,30 @@ export class PrTracker {
     }
   }
 
-  // Reads the PR fresh, checks again, and merges only the commit that was approved.
+  private async resolveThreads(row: PrRecord): Promise<void> {
+    const canResolve = () => {
+      const current = this.record(row.repo, row.number);
+      return current?.head_sha === row.head_sha && this.plan(current).action === 'resolve';
+    };
+    const resolved = await resolveOpenReviewThreads(this.gh, row.repo, row.number, canResolve, (err) => {
+      this.note(row, `Couldn't resolve conversations: ${errorText(err)}`, 'warn');
+    });
+    if (resolved === null) return;
+    this.db.run(`UPDATE pull_requests SET threads_cleared_sha = ? WHERE repo = ? AND number = ?`, row.head_sha, row.repo, row.number);
+    this.note(row, `Resolved ${resolved} open conversation${resolved === 1 ? '' : 's'} so it can merge`);
+  }
+
+  // Reads the PR fresh before resolving conversations or merging the approved commit.
   private async merge(stale: PrRecord) {
     const settings = this.cfg.forRepo(stale.repo);
     this.save(await fetchPr(this.gh, stale.repo, stale.number));
     const row = this.record(stale.repo, stale.number)!;
-    if (!this.plan(row).go) return;
+    const plan = this.plan(row);
+    if (plan.action === 'resolve') {
+      await this.resolveThreads(row);
+      return;
+    }
+    if (!plan.go) return;
     const method = settings.merge.method;
     try {
       await this.gh.octokit.rest.pulls.merge({ ...splitRepo(row.repo), pull_number: row.number, sha: row.head_sha, merge_method: method });

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { Db } from '../src/db.ts';
 import type { GitHub } from '../src/github/client.ts';
 import type { OpenPr } from '../src/github/watch.ts';
-import { approvalSummary, MergeAll, mergeAllPlan, type MergeAllRecord } from '../src/jobs/merge-all.ts';
+import { approvalSummary, fetchMergeAllPr, MergeAll, mergeAllPlan, type MergeAllRecord } from '../src/jobs/merge-all.ts';
 import { MergeFirst } from '../src/jobs/merge-first.ts';
 import { MergePause } from '../src/jobs/merge-pause.ts';
 import { SettingsStore } from '../src/settings.ts';
@@ -80,10 +80,10 @@ const record = (over: Partial<MergeAllRecord> = {}): MergeAllRecord => ({
   repo: 'acme/docs', number: 1, title: 'Docs', url: 'u', author: 'author', state: 'open', draft: 0, head_sha: HEAD, head_ref: 'feature/x', base_ref: 'feature',
   mergeable_state: 'clean', approvals: '["alice"]', objections: '[]', pending: '[]', approved_at: minutesAgo(30), gh_updated_at: 't1',
   activity_at: minutesAgo(30), mine: 0, checked_at: new Date().toISOString(), hold: 0, note: null, failed_sha: null, failed_at: null, updated_from_sha: null, merged_at: null,
-  merged_by: null, merged_by_app: 0, ...over,
+  merged_by: null, merged_by_app: 0, unresolved_threads: null, threads_cleared_sha: null, ...over,
 });
 const on: Parameters<typeof mergeAllPlan>[1] = {
-  dryRun: false, mergeAll: { enabled: true, method: 'squash', excludeBranches: ['main', 'dev'], noUpdateBranches: [], delayMin: 5, quietHours: 48, ignoreFailingChecks: false },
+  dryRun: false, mergeAll: { enabled: true, method: 'squash', excludeBranches: ['main', 'dev'], noUpdateBranches: [], delayMin: 5, quietHours: 48, ignoreFailingChecks: false, resolveThreads: true },
 };
 const plan = (over: Partial<MergeAllRecord> = {}, s = on) => mergeAllPlan(record(over), s);
 
@@ -179,6 +179,28 @@ describe('what the merger does with a PR', () => {
     assert.equal(plan({ mergeable_state: null }).go, false);
   });
 
+  it('resolves open conversations only when blocked and otherwise ready', () => {
+    const blocked = { mergeable_state: 'blocked', unresolved_threads: 1 };
+    const waiting = { status: 'waiting', note: 'Waiting for required checks or reviews', at: null, go: false, action: null };
+    assert.deepEqual(plan(blocked), { status: 'waiting', note: 'Resolving 1 open conversation', at: null, go: true, action: 'resolve' });
+    assert.equal(plan({ ...blocked, unresolved_threads: 2, threads_cleared_sha: NEW }).note, 'Resolving 2 open conversations');
+    assert.deepEqual(plan({ ...blocked, threads_cleared_sha: HEAD }), waiting);
+    assert.deepEqual(plan(blocked, { ...on, mergeAll: { ...on.mergeAll, resolveThreads: false } }), waiting);
+    assert.equal(plan({ ...blocked, mergeable_state: 'clean' }).action, 'merge');
+
+    for (const over of [
+      { hold: 1 }, { draft: 1 }, { pending: '["bob"]' }, { objections: '["bob"]' }, { approved_at: minutesAgo(1) },
+      { approvals: '["alice","bob"]', pending: '["carol"]' }, { mine: 1 },
+    ]) {
+      assert.equal(plan({ ...blocked, ...over }).action, null);
+    }
+    assert.equal(plan(blocked, { ...on, dryRun: true }).action, null);
+    const now = Date.now();
+    for (const context of [{ paused: true }, { reviewing: true }, { queue: [{ number: 2, expires_at: new Date(now + HOUR).toISOString() }] }]) {
+      assert.equal(mergeAllPlan(record(blocked), on, now, context).action, null);
+    }
+  });
+
   it('can merge with failing optional checks once the wait is over', () => {
     const settings = { ...on, mergeAll: { ...on.mergeAll, ignoreFailingChecks: true } };
     const unstable = { mergeable_state: 'unstable' };
@@ -205,10 +227,20 @@ describe('what the merger does with a PR', () => {
 });
 
 type Comments = Record<number, ReturnType<typeof comment>[]>;
-type FakeGitHubOptions = { behindBy?: number | (() => number | Promise<number>); mergeFails?: boolean; conversation?: Comments; threads?: Comments };
+const thread = (id: string, login: string, isResolved = false) => ({ id, isResolved, comments: { nodes: [{ author: { login } }] } });
+type FakeGitHubOptions = {
+  behindBy?: number | (() => number | Promise<number>);
+  mergeFails?: boolean;
+  conversation?: Comments;
+  threads?: Comments;
+  reviewThreads?: ReturnType<typeof thread>[];
+  listThreadError?: Error;
+  resolveError?: (id: string) => Error | undefined;
+};
 
 // GitHub for some PRs. Every call is recorded, so a test can prove nothing else was written.
-function fakeGitHub(prs: Record<number, Record<string, unknown>>, reviews: Record<number, unknown[]>, { behindBy = 0, mergeFails = false, conversation = {}, threads = {} }: FakeGitHubOptions = {}) {
+function fakeGitHub(prs: Record<number, Record<string, unknown>>, reviews: Record<number, unknown[]>, options: FakeGitHubOptions = {}) {
+  const { behindBy = 0, mergeFails = false, conversation = {}, threads = {}, reviewThreads = [], listThreadError, resolveError } = options;
   const calls: { method: string; args: Record<string, unknown> }[] = [];
   const data = (n: number) => ({
     title: `PR ${n}`, html_url: `https://github.com/acme/docs/pull/${n}`, user: { login: 'author' }, draft: false, state: 'open', merged: false,
@@ -250,13 +282,22 @@ function fakeGitHub(prs: Record<number, Record<string, unknown>>, reviews: Recor
     octokit: {
       rest,
       paginate: async (fn: (p: unknown) => Promise<{ data: unknown[] }>, params: unknown) => (await fn(params)).data,
-      graphql: async () => {
-        calls.push({ method: 'graphql', args: {} });
-        throw new Error('unexpected GraphQL call');
+      graphql: async (query: string, args: Record<string, unknown>) => {
+        if (query.includes('resolveReviewThread')) {
+          calls.push({ method: 'resolveReviewThread', args });
+          const error = resolveError?.(String(args.id));
+          if (error) throw error;
+          reviewThreads.find((t) => t.id === args.id)!.isResolved = true;
+          return {};
+        }
+        assert.match(query, /reviewThreads\(first: 100/);
+        calls.push({ method: 'listReviewThreads', args });
+        if (listThreadError) throw listThreadError;
+        return { repository: { pullRequest: { reviewThreads: { nodes: reviewThreads, pageInfo: { hasNextPage: false } } } } };
       },
     },
   } as unknown as GitHub;
-  const writes = () => calls.filter((c) => !['pulls.get', 'pulls.list', 'pulls.listReviews', 'issues.listComments', 'pulls.listReviewComments', 'repos.compareCommitsWithBasehead'].includes(c.method));
+  const writes = () => calls.filter((c) => !['pulls.get', 'pulls.list', 'pulls.listReviews', 'issues.listComments', 'pulls.listReviewComments', 'repos.compareCommitsWithBasehead', 'listReviewThreads'].includes(c.method));
   return { gh, calls, writes };
 }
 
@@ -343,6 +384,67 @@ describe('merging approved PRs in a repo', () => {
     assert.equal(row.state, 'merged');
     assert.equal(row.merged_by_app, 1);
     assert.equal(merger.page().prs[0].merge.note, 'Merged by auto-merge (rebase)');
+  });
+
+  it('resolves all open conversations, then merges on a later refresh', async (t) => {
+    const now = Date.now();
+    t.mock.timers.enable({ apis: ['Date'], now });
+    const prs = { 1: { mergeable_state: 'blocked' } };
+    const { gh, writes } = fakeGitHub(prs, { 1: [review('alice', 'APPROVED')] }, {
+      reviewThreads: [thread('other', 'alice'), thread('owner', 'me'), thread('closed', 'bob', true)],
+    });
+    const merger = new MergeAll(gh, cfg, db);
+    await merger.refresh(open(pr(1)));
+    assert.deepEqual(writes().map((w) => [w.method, w.args.id]), [['resolveReviewThread', 'other'], ['resolveReviewThread', 'owner']]);
+    assert.equal(merger.record('acme/docs', 1)?.unresolved_threads, 2);
+    assert.equal(merger.record('acme/docs', 1)?.threads_cleared_sha, HEAD);
+    assert.equal(merger.record('acme/docs', 1)?.note, 'Resolved 2 open conversations so it can merge');
+
+    prs[1].mergeable_state = 'clean';
+    t.mock.timers.setTime(now + 2 * 60_000);
+    await merger.refresh(open(pr(1)));
+    assert.equal(writes().at(-1)?.method, 'pulls.merge');
+    assert.equal(merger.record('acme/docs', 1)?.unresolved_threads, null);
+  });
+
+  it('records partial conversation resolution and does not retry that head', async () => {
+    const { gh, writes } = fakeGitHub({ 1: { mergeable_state: 'blocked' } }, { 1: [review('alice', 'APPROVED')] }, {
+      reviewThreads: [thread('fail', 'alice'), thread('ok', 'bob')],
+      resolveError: (id) => id === 'fail' ? new Error('Permission denied') : undefined,
+    });
+    const merger = new MergeAll(gh, cfg, db);
+    await merger.refresh(open(pr(1)));
+    const row = merger.record('acme/docs', 1)!;
+    assert.equal(row.threads_cleared_sha, HEAD);
+    assert.equal(row.failed_sha, HEAD);
+    assert.match(row.note!, /Couldn't resolve conversations: Permission denied/);
+    assert.match(row.note!, /Resolved 1 open conversation so it can merge/);
+    merger.setHold('acme/docs', 1, false);
+    await merger.refresh(open(pr(1)));
+    assert.deepEqual(writes().map((w) => [w.method, w.args.id]), [['resolveReviewThread', 'fail'], ['resolveReviewThread', 'ok']]);
+  });
+
+  it('propagates a conversation resolution rate limit without recording the head', async () => {
+    const error = Object.assign(new Error('Too many requests'), { status: 429 });
+    const { gh } = fakeGitHub({ 1: { mergeable_state: 'blocked' } }, { 1: [review('alice', 'APPROVED')] }, {
+      reviewThreads: [thread('other', 'alice')], resolveError: () => error,
+    });
+    const merger = new MergeAll(gh, cfg, db);
+    await assert.rejects(merger.refresh(open(pr(1))), (err) => err === error);
+    assert.equal(merger.record('acme/docs', 1)?.threads_cleared_sha, null);
+  });
+
+  it('looks up conversations only for an open, blocked PR and tolerates a failed lookup', async () => {
+    const prs = { 1: { mergeable_state: 'blocked', state: 'closed' } };
+    const error = new Error('Permission denied');
+    const { gh, calls } = fakeGitHub(prs, {}, { listThreadError: error });
+    assert.equal((await fetchMergeAllPr(gh, 'acme/docs', 1)).unresolved_threads, null);
+    assert.ok(!calls.some((c) => c.method === 'listReviewThreads'));
+    prs[1].state = 'open';
+    assert.equal((await fetchMergeAllPr(gh, 'acme/docs', 1)).unresolved_threads, null);
+    assert.equal(calls.filter((c) => c.method === 'listReviewThreads').length, 1);
+    Object.assign(error, { status: 429 });
+    await assert.rejects(fetchMergeAllPr(gh, 'acme/docs', 1), (err) => err === error);
   });
 
   it('rechecks and merges an unstable PR when the repo allows it', async () => {

@@ -84,6 +84,9 @@ export const RepoSchema = z.object({
       // Merge while checks GitHub doesn't require are failing or still running.
       // Required checks still block because GitHub refuses those merges.
       ignoreFailingChecks: z.boolean().default(false),
+      // Resolve every open review conversation once the PR is otherwise ready, when GitHub
+      // blocks the merge (for example, the branch rules require resolved conversations).
+      resolveThreads: z.boolean().default(true),
       // Delete the PR's branch after merging, when it's in the same repo.
       deleteBranch: z.boolean().default(false),
       // Branches never deleted after a merge. Use names or patterns such as release/*.
@@ -109,6 +112,9 @@ export const RepoSchema = z.object({
       // Merge while checks GitHub doesn't require are failing or still running.
       // Required checks still block because GitHub refuses those merges.
       ignoreFailingChecks: z.boolean().default(false),
+      // Resolve every open review conversation once the PR is otherwise ready, when GitHub
+      // blocks the merge (for example, the branch rules require resolved conversations).
+      resolveThreads: z.boolean().default(true),
     })
     .prefault({}),
   // Record new issues and conversation comments that mention you, so you can see what was asked.

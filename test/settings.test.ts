@@ -53,6 +53,40 @@ describe('SettingsStore', () => {
     assert.ok(setBranches(Array.from({ length: 10 }, (_, i) => `branch-${i}`)).ok);
   });
 
+  it('defaults both mergers to resolving open conversations and keeps their switches independent', () => {
+    const cfg = new SettingsStore(db);
+    const added = setRepo(cfg, 'acme/api', { merge: { enabled: true }, mergeAll: { enabled: true } });
+    assert.equal(added.merge.resolveThreads, true);
+    assert.equal(added.mergeAll.resolveThreads, true);
+    setRepo(cfg, 'acme/api', { merge: { ...added.merge, resolveThreads: false } });
+    const reloaded = new SettingsStore(db).forRepo('acme/api');
+    assert.equal(reloaded.merge.resolveThreads, false);
+    assert.equal(reloaded.mergeAll.resolveThreads, true);
+  });
+
+  it('adds nullable conversation tracking to existing PR rows and preserves it on reopening', () => {
+    const tables = ['merge_all_prs', 'pull_requests'];
+    for (const table of tables) {
+      db.sql.exec(`ALTER TABLE ${table} DROP COLUMN unresolved_threads; ALTER TABLE ${table} DROP COLUMN threads_cleared_sha;`);
+      db.run(`INSERT INTO ${table} (repo, number, state, checked_at, title) VALUES (?, ?, ?, ?, ?)`, 'acme/api', 1, 'open', 't1', 'Existing PR');
+    }
+    db.sql.close();
+    db = new Db(dir);
+    const getRow = (table: string) => ({ ...db.get<{ title: string; unresolved_threads: number | null; threads_cleared_sha: string | null }>(
+      `SELECT title, unresolved_threads, threads_cleared_sha FROM ${table} WHERE number = 1`,
+    ) });
+    const sha = 'a'.repeat(40);
+    for (const table of tables) {
+      assert.deepEqual(getRow(table), { title: 'Existing PR', unresolved_threads: null, threads_cleared_sha: null });
+      db.run(`UPDATE ${table} SET unresolved_threads = ?, threads_cleared_sha = ? WHERE number = 1`, 2, sha);
+    }
+    db.sql.close();
+    db = new Db(dir);
+    for (const table of tables) {
+      assert.deepEqual(getRow(table), { title: 'Existing PR', unresolved_threads: 2, threads_cleared_sha: sha });
+    }
+  });
+
   it('saves Deadline as a repo review profile', () => {
     const cfg = new SettingsStore(db);
     setRepo(cfg, 'owner/repo', { profile: 'deadline' });

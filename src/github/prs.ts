@@ -1,4 +1,4 @@
-import { httpStatus, splitRepo, type GitHub } from './client.ts';
+import { httpStatus, rateLimited, splitRepo, type GitHub } from './client.ts';
 
 export interface PrInfo {
   repo: string;
@@ -229,6 +229,45 @@ export async function resolveReviewThread(gh: GitHub, threadId: string): Promise
     }`,
     { id: threadId },
   ).catch(rethrowReviewThreadError);
+}
+
+export async function countUnresolvedReviewThreads(gh: GitHub, repo: string, number: number): Promise<number | null> {
+  try {
+    return (await listReviewThreads(gh, repo, number)).filter((thread) => !thread.isResolved).length;
+  } catch (err) {
+    if (rateLimited(err)) throw err;
+    return null;
+  }
+}
+
+export async function resolveOpenReviewThreads(
+  gh: GitHub,
+  repo: string,
+  number: number,
+  canResolve: () => boolean,
+  warn: (err: unknown) => void,
+): Promise<number | null> {
+  const onError = (err: unknown) => {
+    if (rateLimited(err)) throw err;
+    warn(err);
+  };
+  const threads = await listReviewThreads(gh, repo, number).catch((err: unknown) => {
+    onError(err);
+    return [];
+  });
+  if (!canResolve()) return null;
+  let resolved = 0;
+  for (const thread of threads) {
+    if (thread.isResolved) continue;
+    if (!canResolve()) return null;
+    try {
+      await resolveReviewThread(gh, thread.id);
+      resolved++;
+    } catch (err) {
+      onError(err);
+    }
+  }
+  return resolved;
 }
 
 const ISSUE_REF = /(?:^|[\s(,])(?:([\w.-]+\/[\w.-]+))?#(\d+)\b|https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)/g;

@@ -24,10 +24,10 @@ const record = (over: Partial<PrRecord> = {}): PrRecord => ({
   repo: 'acme/api', number: 1, title: 'Fix', url: 'u', author: 'author', state: 'open', draft: 0, head_sha: HEAD, head_ref: 'fix', head_repo: 'acme/api',
   base_ref: 'main', my_review: 'APPROVED', my_review_sha: HEAD, my_review_at: minutesAgo(30), my_pending: 0, changes_by: '[]', approved_by: '[]',
   mergeable_state: 'clean', gh_updated_at: 't1', checked_at: new Date().toISOString(), merged_at: null, merged_by: null, hold: 0, merge_note: null,
-  merge_failed_sha: null, merge_failed_at: null, threads_resolved_sha: null, ...over,
+  merge_failed_sha: null, merge_failed_at: null, threads_resolved_sha: null, unresolved_threads: null, threads_cleared_sha: null, ...over,
 });
 const on: Parameters<typeof mergePlan>[1] = {
-  enabled: true, dryRun: false, merge: { enabled: true, method: 'squash', delayMin: 10, deleteBranch: false, excludeBranches: [], ignoreFailingChecks: false, keepBranches: ['main', 'master', 'dev'] },
+  enabled: true, dryRun: false, merge: { enabled: true, method: 'squash', delayMin: 10, deleteBranch: false, excludeBranches: [], ignoreFailingChecks: false, keepBranches: ['main', 'master', 'dev'], resolveThreads: true },
 };
 const plan = (over: Partial<PrRecord> = {}, s = on) => mergePlan(record(over), s, 'me');
 
@@ -114,6 +114,27 @@ describe('when auto-merge merges', () => {
     assert.equal(plan({ mergeable_state: null }).go, false);
   });
 
+  it('resolves blocked conversations only after the PR passes the other merge gates', () => {
+    const blocked = { mergeable_state: 'blocked', unresolved_threads: 2 };
+    const waiting = { status: 'waiting', note: 'Waiting for required checks or reviews', at: null, go: false };
+    assert.deepEqual(plan(blocked), { status: 'waiting', note: 'Resolving 2 open conversations', at: null, go: false, action: 'resolve' });
+    assert.equal(plan({ ...blocked, unresolved_threads: 1, threads_cleared_sha: OLD }).note, 'Resolving 1 open conversation');
+    assert.deepEqual(plan({ ...blocked, threads_cleared_sha: HEAD }), waiting);
+    assert.deepEqual(plan(blocked, { ...on, merge: { ...on.merge, resolveThreads: false } }), waiting);
+    assert.deepEqual(plan({ ...blocked, mergeable_state: 'clean' }), plan());
+
+    for (const over of [
+      { hold: 1 }, { draft: 1 }, { my_review: null }, { my_review_sha: OLD }, { changes_by: '["other"]' }, { my_review_at: minutesAgo(1) },
+    ]) {
+      assert.equal(plan({ ...blocked, ...over }).action, undefined);
+    }
+    assert.equal(plan(blocked, { ...on, dryRun: true }).action, undefined);
+    const now = Date.now();
+    for (const context of [{ paused: true }, { reviewing: true }, { queue: [{ number: 2, expires_at: new Date(now + 3600_000).toISOString() }] }]) {
+      assert.equal(mergePlan(record(blocked), on, 'me', now, context).action, undefined);
+    }
+  });
+
   it('can merge with failing optional checks once the wait is over', () => {
     const settings = { ...on, merge: { ...on.merge, ignoreFailingChecks: true } };
     const unstable = { mergeable_state: 'unstable' };
@@ -147,6 +168,7 @@ const thread = (id: string, startedBy: string | null, isResolved = false) => ({
 });
 type FakeGitHubOptions = {
   pages?: ReturnType<typeof thread>[][];
+  onListThreads?: () => void;
   resolveError?: (id: string) => Error | undefined;
   defaultBranch?: string;
   protectedBranch?: boolean;
@@ -156,7 +178,7 @@ type FakeGitHubOptions = {
 
 // GitHub for one PR: its details, its reviews and threads, and what was merged or deleted.
 function fakeGitHub(pr: Record<string, unknown> = {}, reviews: Review[] = [], mergeFails?: { status: number; message: string }, options: FakeGitHubOptions = {}) {
-  const { pages = [[]], resolveError, defaultBranch = 'main', protectedBranch = false, openPrs = [], listError } = options;
+  const { pages = [[]], onListThreads, resolveError, defaultBranch = 'main', protectedBranch = false, openPrs = [], listError } = options;
   const calls = { get: 0, reviews: 0, merged: [] as unknown[], deleted: [] as string[], branchChecks: [] as unknown[], threadPages: [] as (string | null)[], resolved: [] as string[] };
   const data = () => ({
     title: 'Fix', html_url: 'https://github.com/acme/api/pull/1', user: { login: 'author' }, draft: false, state: 'open', merged: false,
@@ -179,6 +201,7 @@ function fakeGitHub(pr: Record<string, unknown> = {}, reviews: Review[] = [], me
         assert.match(query, /comments\(first: 1\)/);
         const page = Number(variables.cursor ?? 0);
         calls.threadPages.push(variables.cursor);
+        onListThreads?.();
         const hasNextPage = page + 1 < pages.length;
         return { repository: { pullRequest: { reviewThreads: { nodes: pages[page], pageInfo: { hasNextPage, endCursor: hasNextPage ? String(page + 1) : null } } } } };
       },
@@ -274,6 +297,79 @@ describe('keeping reviewed PRs up to date, and merging them', () => {
 
   it('defaults the branch keep list to main, master and dev', () => {
     assert.deepEqual(cfg.forRepo('acme/api').merge.keepBranches, ['main', 'master', 'dev']);
+  });
+
+  describe('resolving conversations before merging', () => {
+    const repo = 'acme/api';
+
+    beforeEach(() => {
+      setRepo(cfg, repo, { approval: { resolveThreads: false } });
+    });
+
+    it('resolves every open conversation across pages and waits for a later refresh to merge', async (t) => {
+      const now = Date.now();
+      t.mock.timers.enable({ apis: ['Date'], now });
+      const details = { mergeable_state: 'blocked' };
+      const { gh, calls } = fakeGitHub(details, [review('me', 'APPROVED')], undefined, {
+        pages: [[thread('other', 'lead'), thread('closed', 'other', true)], [thread('owner', 'me'), thread('unknown', null)]],
+      });
+      const tracker = new PrTracker(gh, cfg, db);
+
+      await tracker.refresh(open());
+      assert.deepEqual(calls.threadPages, [null, '1', null, '1', null, '1']);
+      assert.deepEqual(calls.resolved, ['other', 'owner', 'unknown']);
+      assert.deepEqual(calls.merged, []);
+      assert.equal(tracker.record(repo, 1)?.unresolved_threads, 3);
+      assert.equal(tracker.record(repo, 1)?.threads_cleared_sha, HEAD);
+      assert.ok(db.events(jobId).some((e) => e.message === 'Resolved 3 open conversations so it can merge'));
+
+      details.mergeable_state = 'clean';
+      t.mock.timers.setTime(now + 60_000);
+      await tracker.refresh(open());
+      assert.equal(calls.merged.length, 1);
+      assert.equal(tracker.record(repo, 1)?.unresolved_threads, null);
+    });
+
+    it('warns on a partial failure and records the attempted head', async () => {
+      const { gh, calls } = fakeGitHub({ mergeable_state: 'blocked' }, [review('me', 'APPROVED')], undefined, {
+        pages: [[thread('fail', 'lead'), thread('ok', 'other')]],
+        resolveError: (id) => id === 'fail' ? new Error('Permission denied') : undefined,
+      });
+      const tracker = new PrTracker(gh, cfg, db);
+      await tracker.refresh(open());
+      assert.equal(tracker.record(repo, 1)?.threads_cleared_sha, HEAD);
+      assert.ok(db.events(jobId).some((e) => e.level === 'warn' && e.message === "Couldn't resolve conversations: Permission denied"));
+      assert.ok(db.events(jobId).some((e) => e.message === 'Resolved 1 open conversation so it can merge'));
+      await tracker.refresh(open());
+      assert.deepEqual(calls.resolved, ['fail', 'ok']);
+      assert.deepEqual(calls.merged, []);
+    });
+
+    it('propagates rate limits and keeps the head eligible to retry', async () => {
+      const error = Object.assign(new Error('GraphQL Rate Limit Exceeded'), { response: { data: { errors: [{ type: 'RATE_LIMITED' }] } } });
+      const { gh, calls } = fakeGitHub({ mergeable_state: 'blocked' }, [review('me', 'APPROVED')], undefined, {
+        pages: [[thread('other', 'lead')]], resolveError: () => error,
+      });
+      const tracker = new PrTracker(gh, cfg, db);
+      await assert.rejects(tracker.refresh(open()), { status: 429, cause: error });
+      assert.equal(tracker.record(repo, 1)?.threads_cleared_sha, null);
+      assert.deepEqual(calls.merged, []);
+    });
+
+    it('checks for a pause after listing the conversations and resumes on a later refresh', async () => {
+      const pause = new MergePause(db);
+      let reads = 0;
+      const { gh, calls } = fakeGitHub({ mergeable_state: 'blocked' }, [review('me', 'APPROVED')], undefined, {
+        pages: [[thread('other', 'lead')]], onListThreads: () => { if (++reads === 3) pause.set(true, '@owner'); },
+      });
+      const tracker = new PrTracker(gh, cfg, db);
+      await tracker.refresh(open());
+      assert.deepEqual(calls.resolved, []);
+      assert.equal(tracker.record(repo, 1)?.threads_cleared_sha, null);
+      pause.set(false, '@owner');
+      await tracker.refresh(open());
+      assert.deepEqual(calls.resolved, ['other']);
+    });
   });
 
   it('skips the merge if paused during the fresh read and allows it after continuing', async (t) => {

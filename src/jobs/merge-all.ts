@@ -2,8 +2,7 @@
 // a majority approves and the PR has been quiet long enough. An objection blocks the merge.
 // By default, a branch behind its base is updated first, then merged once GitHub allows it.
 //
-// It never writes anything on the PR itself: no comments, reviews, labels or review requests.
-// The only GitHub writes are "update branch" and the merge. What it did is recorded here.
+// It can update the branch, resolve review conversations and merge. What it did is recorded here.
 //
 // A PR is read again when GitHub's open-PR list (which the poller fetches anyway) shows it
 // changed. Approved PRs waiting on GitHub (checks running, branch just updated) are read
@@ -12,6 +11,7 @@
 import { bus } from '../bus.ts';
 import { nowIso, type Db } from '../db.ts';
 import { errorText, httpStatus, rateLimited, splitRepo, type GitHub } from '../github/client.ts';
+import { countUnresolvedReviewThreads, resolveOpenReviewThreads } from '../github/prs.ts';
 import type { OpenPr } from '../github/watch.ts';
 import type { RepoSettings, SettingsStore } from '../settings.ts';
 import { AUTO_MERGE_PAUSED_NOTE, type MergeAllPage, type MergeAllRow, type MergeStatus } from '../types.ts';
@@ -31,6 +31,8 @@ export interface MergeAllRecord {
   head_ref: string | null;
   base_ref: string;
   mergeable_state: string | null;
+  unresolved_threads: number | null;
+  threads_cleared_sha: string | null;
   approvals: string; // JSON string[]
   objections: string; // JSON string[]
   pending: string; // JSON string[]: reviewers who haven't approved, and "team:<slug>"
@@ -49,11 +51,11 @@ export interface MergeAllRecord {
   merged_by_app: number;
 }
 
-type Fetched = Omit<MergeAllRecord, 'hold' | 'note' | 'failed_sha' | 'failed_at' | 'updated_from_sha' | 'merged_by_app'>;
+type Fetched = Omit<MergeAllRecord, 'hold' | 'note' | 'failed_sha' | 'failed_at' | 'updated_from_sha' | 'merged_by_app' | 'threads_cleared_sha'>;
 
 // GitHub requests are spent on at most this many PRs per check.
 const MAX_FETCH = 5;
-// Updates and merges per check.
+// Branch updates, conversation resolution attempts and merges per check.
 const MAX_ACT = 5;
 const WAITING_EVERY_MS = 2 * 60_000;
 const RETRY_FAILED_MS = 30 * 60_000;
@@ -135,7 +137,7 @@ export interface MergeAllPlan {
   // When the approval delay, quiet period, or failure cooldown ends.
   at: string | null;
   go: boolean;
-  action: 'merge' | 'update' | null;
+  action: 'merge' | 'update' | 'resolve' | null;
 }
 
 function noUpdateBranch(r: MergeAllRecord, patterns: string[]): string | null {
@@ -198,7 +200,13 @@ export function mergeAllPlan(
       return plan('waiting', 'Updating the branch', null, 'update');
     }
     case 'draft': return plan('none', 'The PR is a draft');
-    case 'blocked': return plan('waiting', 'Waiting for required checks or reviews');
+    case 'blocked': {
+      const count = r.unresolved_threads ?? 0;
+      if (s.mergeAll.resolveThreads && count > 0 && r.threads_cleared_sha !== r.head_sha) {
+        return plan('waiting', `Resolving ${count} open conversation${count === 1 ? '' : 's'}`, null, 'resolve');
+      }
+      return plan('waiting', 'Waiting for required checks or reviews');
+    }
     case 'unstable':
       if (!s.mergeAll.ignoreFailingChecks) return plan('waiting', 'Some checks are failing or still running');
       break;
@@ -230,10 +238,12 @@ export async function fetchMergeAllPr(gh: GitHub, repo: string, number: number, 
   const checkedAt = nowIso();
   const since = previous?.activity_at ?? p.created_at;
   const { pulls, issues } = gh.octokit.rest;
-  const [reviews, conversation, threads] = await Promise.all([
+  const state = p.merged ? 'merged' : p.state === 'closed' ? 'closed' : 'open';
+  const [reviews, conversation, threads, unresolvedThreads] = await Promise.all([
     gh.octokit.paginate(pulls.listReviews, { ...pullParams, per_page: 100 }),
     gh.octokit.paginate(issues.listComments, { ...repoParams, issue_number: number, since, per_page: 100 }),
     gh.octokit.paginate(pulls.listReviewComments, { ...pullParams, since, sort: 'created', direction: 'desc', per_page: 100 }),
+    state === 'open' && p.mergeable_state === 'blocked' ? countUnresolvedReviewThreads(gh, repo, number) : null,
   ]);
   const author = p.user?.login ?? 'unknown';
   const requested = p.requested_reviewers ?? [];
@@ -254,12 +264,13 @@ export async function fetchMergeAllPr(gh: GitHub, repo: string, number: number, 
     title: p.title,
     url: p.html_url,
     author,
-    state: p.merged ? 'merged' : p.state === 'closed' ? 'closed' : 'open',
+    state,
     draft: p.draft ? 1 : 0,
     head_sha: p.head.sha,
     head_ref: p.head.ref,
     base_ref: p.base.ref,
     mergeable_state: p.mergeable_state ?? null,
+    unresolved_threads: unresolvedThreads,
     approvals: JSON.stringify(summary.approvals),
     objections: JSON.stringify(summary.objections),
     pending: JSON.stringify(summary.pending),
@@ -403,12 +414,39 @@ export class MergeAll {
     console.log(`[merge-all] ${row.repo}#${row.number}: ${note}`);
   }
 
-  // Reads the PR fresh, checks again, then updates its branch or merges the commit it checked.
+  private async resolveThreads(row: MergeAllRecord): Promise<void> {
+    let failure: string | undefined;
+    const canResolve = () => {
+      const current = this.record(row.repo, row.number);
+      return current?.head_sha === row.head_sha && this.plan(current).action === 'resolve';
+    };
+    let resolved: number | null;
+    try {
+      resolved = await resolveOpenReviewThreads(this.gh, row.repo, row.number, canResolve, (err) => {
+        failure ??= `Couldn't resolve conversations: ${errorText(err)}`;
+      });
+    } finally {
+      if (failure) this.fail(row, failure);
+    }
+    if (resolved === null) return;
+    const note = `Resolved ${resolved} open conversation${resolved === 1 ? '' : 's'} so it can merge`;
+    this.db.run(
+      `UPDATE merge_all_prs SET threads_cleared_sha = ?, note = ? WHERE repo = ? AND number = ?`,
+      row.head_sha, failure ? `${failure}. ${note}` : note, row.repo, row.number,
+    );
+    console.log(`[merge-all] ${row.repo}#${row.number}: ${note}`);
+  }
+
+  // Reads the PR fresh and checks again before acting.
   private async act(stale: MergeAllRecord): Promise<boolean> {
     this.save(await fetchMergeAllPr(this.gh, stale.repo, stale.number, stale));
     const row = this.record(stale.repo, stale.number)!;
     const plan = this.plan(row);
     if (!plan.go) return true;
+    if (plan.action === 'resolve') {
+      await this.resolveThreads(row);
+      return true;
+    }
     const { owner, repo } = splitRepo(row.repo);
 
     // GitHub says "behind" only when the repo requires up-to-date branches; ask directly.

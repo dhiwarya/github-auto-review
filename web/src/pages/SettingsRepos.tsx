@@ -307,6 +307,12 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
               hint="Merges while checks GitHub doesn't require are failing or still running. Checks GitHub requires still block the merge."
             />
             <Toggle
+              checked={repo.merge.resolveThreads}
+              onChange={(v) => set((r) => void (r.merge.resolveThreads = v))}
+              label="Resolve open conversations so it can merge"
+              hint="When everything else is ready but GitHub still blocks the merge, mark every open review conversation on the PR as resolved, then merge. Anyone's conversations, not only yours."
+            />
+            <Toggle
               checked={repo.merge.deleteBranch}
               onChange={(v) => set((r) => void (r.merge.deleteBranch = v))}
               label="Delete the branch after merging"
@@ -377,6 +383,12 @@ function RepoForm({ i, repo, draft, saved, edit, errorFor, seen, onRemoved }: Fo
               onChange={(v) => set((r) => void (r.mergeAll.ignoreFailingChecks = v))}
               label="Merge even if checks fail"
               hint="Merges while checks GitHub doesn't require are failing or still running. Checks GitHub requires still block the merge."
+            />
+            <Toggle
+              checked={repo.mergeAll.resolveThreads}
+              onChange={(v) => set((r) => void (r.mergeAll.resolveThreads = v))}
+              label="Resolve open conversations so it can merge"
+              hint="When everything else is ready but GitHub still blocks the merge, mark every open review conversation on the PR as resolved, then merge. Anyone's conversations, not only yours."
             />
             <p className="small muted">The GitHub login needs write access to update branches and merge.</p>
           </>
